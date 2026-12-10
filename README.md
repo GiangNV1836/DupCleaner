@@ -1,2 +1,58 @@
 # DupCleaner
-Ứng dụng Windows portable lọc và dọn file trùng nội dung theo từng byte, tối ưu tốc độ quét, lưu trữ SQLite, chuyển Thùng rác an toàn và có dashboard thống kê.
+
+DupCleaner is a portable Windows desktop app for finding duplicate files by
+their exact contents. It scans folders, verifies candidate files byte-for-byte,
+and shows paged duplicate groups and summary statistics. Selected files can be
+reviewed in a dry-run plan, then sent to the Recycle Bin or quarantined on the
+same drive. Permanent deletion is disabled by default, must be enabled in
+Settings, and requires a separate confirmation. Scan filters, cleanup settings,
+language, theme, and recent folders are stored beside the executable.
+
+## Requirements
+
+- Rust stable (`rustup` installs the toolchain in `rust-toolchain.toml`).
+- Windows 10/11 x64 and the Microsoft Edge WebView2 Runtime to run the desktop
+  app.
+- Linux is supported for core tests.
+
+## Development
+
+```sh
+cargo test -p dupcleaner-core
+cargo fmt --check
+```
+
+For a reproducible scan benchmark, generate a dataset in a new empty directory
+and run the core scanner example:
+
+```sh
+python tools/gendata/generate.py /path/to/empty/benchmark-data --files 100000 --duplicate-ratio 0.1
+cargo run --release -p dupcleaner-core --example scan_bench -- /path/to/empty/benchmark-data
+```
+
+Pass `--size-variants 128` for a spread of file sizes; the default single-size
+dataset is a deliberately difficult stress case.
+
+The desktop shell uses Tauri v2 and the plain HTML/CSS/JavaScript frontend in
+`web/`. Build the portable executable on Windows (where the desktop system
+dependencies are available) without an installer with:
+
+```sh
+cargo build --release -p dupcleaner
+```
+
+## Safety
+
+- The scanner never writes to, renames, or deletes scanned files.
+- Candidate groups are first grouped by size and BLAKE3 hash, then verified by
+  comparing file bytes.
+- Symlinks are not followed. Unreadable files are reported and skipped.
+- Cleanup is available only through the tested core `actions` module. It
+  rechecks file identity, size, modification time, and exact bytes against a
+  retained copy immediately before acting. Protected and system locations are
+  rejected, and an action journal is committed before file operations begin.
+- Duplicate results can be exported to CSV or JSON under `data/exports`.
+- DupCleaner does not use a network service or shell plugin.
+
+See [AGENTS.md](AGENTS.md) for project constraints and the supplied product
+specification for the full roadmap.

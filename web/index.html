@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>DupCleaner</title>
+    <link rel="stylesheet" href="./css/app.css" />
+    <script type="module" src="./js/app.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="#" aria-label="DupCleaner">
+          <span class="brand-mark" aria-hidden="true">D</span>
+          <span>DupCleaner</span>
+        </a>
+        <nav class="navigation" aria-label="Main navigation">
+          <button class="nav-item active" data-view="scan"><span aria-hidden="true">⌕</span><span data-i18n="navScan">Quét</span></button>
+          <button class="nav-item" data-view="dashboard"><span aria-hidden="true">▦</span><span data-i18n="navDashboard">Tổng quan</span></button>
+          <button class="nav-item" data-view="groups"><span aria-hidden="true">▤</span><span data-i18n="navGroups">Nhóm trùng</span></button>
+          <button class="nav-item" data-view="action-log"><span aria-hidden="true">☷</span><span data-i18n="navActionLog">Nhật ký</span></button>
+          <button class="nav-item" data-view="settings"><span aria-hidden="true">⚙</span><span data-i18n="navSettings">Cài đặt</span></button>
+          <button class="nav-item" data-view="about"><span aria-hidden="true">ⓘ</span><span data-i18n="navAbout">Giới thiệu</span></button>
+        </nav>
+        <div class="sidebar-bottom">
+          <label class="language-switch">
+            <span data-i18n="language">Ngôn ngữ</span>
+            <select id="language-select" aria-label="Language">
+              <option value="vi">Tiếng Việt</option>
+              <option value="en">English</option>
+            </select>
+          </label>
+          <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Toggle theme">
+            <span aria-hidden="true">◐</span><span data-i18n="theme">Giao diện</span>
+          </button>
+          <div class="author">
+            <span class="author-dot"></span>
+            <span>Developed by GiangNV</span>
+            <span id="version" class="version">v0.1.0</span>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div>
+            <p class="eyebrow" data-i18n="workspace">KHÔNG GIAN LÀM VIỆC</p>
+            <h1 id="page-title" data-i18n="scanTitle">Tìm file trùng lặp</h1>
+          </div>
+          <div class="topbar-status"><span class="status-dot"></span><span data-i18n="localOnly">Chỉ xử lý trên thiết bị</span></div>
+        </header>
+
+        <section class="view-panel active" id="view-scan">
+          <div class="intro-row">
+            <div>
+              <h2 data-i18n="scanHeading">Quét an toàn, không thay đổi file</h2>
+              <p data-i18n="scanDescription">DupCleaner chỉ đọc nội dung để xác minh chính xác từng byte. Không có file nào bị xóa.</p>
+            </div>
+            <div class="scan-badge"><span aria-hidden="true">✓</span><span data-i18n="verifiedOnly">Chỉ hiện bản trùng đã xác minh</span></div>
+          </div>
+
+          <article class="card scope-card">
+            <div class="card-heading">
+              <div><h3 data-i18n="scanLocations">Vị trí quét</h3><p data-i18n="locationsHelp">Chọn thư mục hoặc kéo thả thư mục vào đây</p></div>
+              <button id="add-folder" class="button button-secondary" type="button"><span aria-hidden="true">＋</span><span data-i18n="addFolder">Thêm thư mục</span></button>
+            </div>
+            <form id="path-form" class="path-form">
+              <label class="sr-only" for="path-input" data-i18n="pathPlaceholder">Nhập hoặc dán đường dẫn thư mục</label>
+              <input id="path-input" type="text" list="recent-roots" autocomplete="off" spellcheck="false" placeholder="C:\Users\You\Documents" />
+              <datalist id="recent-roots"></datalist>
+              <button class="button button-quiet" type="submit" data-i18n="addPath">Thêm đường dẫn</button>
+            </form>
+            <div id="drop-zone" class="drop-zone" tabindex="0">
+              <span class="drop-icon" aria-hidden="true">⇩</span>
+              <span data-i18n="dropHint">Kéo thả thư mục hoặc ổ đĩa từ Explorer</span>
+            </div>
+            <section class="drive-picker" aria-labelledby="drives-heading">
+              <div class="drive-picker-heading">
+                <h4 id="drives-heading" data-i18n="availableDrives">Ổ đĩa khả dụng</h4>
+                <button id="refresh-drives" class="button button-quiet" type="button" data-i18n="refreshDrives">Làm mới</button>
+              </div>
+              <ul id="drive-list" class="drive-list" aria-live="polite"></ul>
+            </section>
+            <ul id="root-list" class="root-list" aria-live="polite"></ul>
+            <div class="filter-row">
+              <label class="filter-control"><span data-i18n="minSize">Dung lượng tối thiểu</span><span class="input-with-unit"><input id="min-size" type="number" min="0" value="1" /><span>bytes</span></span></label>
+              <label class="filter-control"><span data-i18n="maxSize">Dung lượng tối đa</span><span class="input-with-unit"><input id="max-size" type="number" min="0" /><span>bytes</span></span></label>
+              <label class="checkbox-control"><input id="include-hidden" type="checkbox" /><span data-i18n="includeHidden">Bao gồm file ẩn</span></label>
+            </div>
+            <details class="advanced-filters">
+              <summary data-i18n="advancedFilters">Bộ lọc nâng cao</summary>
+              <div class="advanced-grid">
+                <label><span data-i18n="excludeDirectories">Thư mục loại trừ</span><span class="filter-label-row"><button id="select-exclude-dirs" class="button button-quiet" type="button" data-i18n="chooseExcludedFolders">Chọn thư mục loại trừ</button></span><textarea id="exclude-dirs" rows="2"></textarea></label>
+                <label><span data-i18n="excludeGlobs">Mẫu tên loại trừ</span><input id="exclude-globs" type="text" data-i18n-placeholder="globPlaceholder" placeholder="*.tmp, cache-*" /></label>
+                <label><span data-i18n="customExtensions">Đuôi tùy chỉnh</span><input id="custom-extensions" type="text" data-i18n-placeholder="extensionPlaceholder" placeholder=".log, .bak" /></label>
+                <label><span data-i18n="modifiedFrom">Sửa đổi từ ngày</span><input id="modified-from" type="date" /></label>
+                <label><span data-i18n="modifiedTo">Sửa đổi đến ngày</span><input id="modified-to" type="date" /></label>
+                <label><span data-i18n="maxDepth">Độ sâu tối đa</span><input id="max-depth" type="number" min="0" data-i18n-placeholder="unlimitedPlaceholder" placeholder="Không giới hạn" /></label>
+                <fieldset class="kind-filters">
+                  <legend data-i18n="filterKinds">Loại file</legend>
+                  <label><input type="checkbox" name="scan-kind" value="image" /><span data-i18n="kindImage">Hình ảnh</span></label>
+                  <label><input type="checkbox" name="scan-kind" value="video" /><span data-i18n="kindVideo">Video</span></label>
+                  <label><input type="checkbox" name="scan-kind" value="document" /><span data-i18n="kindDocument">Tài liệu</span></label>
+                  <label><input type="checkbox" name="scan-kind" value="audio" /><span data-i18n="kindAudio">Âm thanh</span></label>
+                  <label><input type="checkbox" name="scan-kind" value="archive" /><span data-i18n="kindArchive">Tệp nén</span></label>
+                  <label><input type="checkbox" name="scan-kind" value="other" /><span data-i18n="kindOther">Khác</span></label>
+                </fieldset>
+              </div>
+            </details>
+            <div class="card-footer">
+              <span class="safe-note"><span aria-hidden="true">◈</span><span data-i18n="safeNote">Không xóa hoặc sửa nội dung file</span></span>
+              <button id="start-scan" class="button button-primary" type="button" disabled><span aria-hidden="true">⌕</span><span data-i18n="startScan">Bắt đầu quét</span></button>
+            </div>
+          </article>
+
+          <article id="progress-card" class="card progress-card hidden" aria-live="polite">
+            <div class="progress-heading"><div><h3 data-i18n="scanning">Đang quét...</h3><p id="progress-phase">—</p></div><div class="progress-actions"><strong id="progress-count">0</strong><button id="pause-scan" class="button button-quiet" type="button" data-i18n="pauseScan">Tạm dừng</button><button id="cancel-scan" class="button button-quiet" type="button" data-i18n="cancelScan">Hủy</button></div></div>
+            <div class="progress-track"><progress id="progress-bar" max="100" value="0" aria-label="Scan progress"></progress></div>
+            <p id="progress-detail" class="muted">—</p>
+            <p id="progress-metrics" class="muted"></p>
+          </article>
+          <div class="stats-grid">
+            <article class="stat-card"><span class="stat-icon blue">▧</span><span data-i18n="filesScanned">File đã quét</span><strong id="stat-files">0</strong></article>
+            <article class="stat-card"><span class="stat-icon violet">⧉</span><span data-i18n="duplicateGroups">Nhóm trùng</span><strong id="stat-groups">0</strong></article>
+            <article class="stat-card"><span class="stat-icon green">↗</span><span data-i18n="recoverable">Có thể thu hồi</span><strong id="stat-reclaimable">0 B</strong></article>
+          </div>
+          <div id="error-message" class="alert hidden" role="status"></div>
+        </section>
+
+        <section class="view-panel" id="view-dashboard">
+          <div class="section-heading"><div><h2 data-i18n="overviewHeading">Tổng quan kết quả</h2><p data-i18n="overviewHelp">Thống kê của lần quét gần nhất</p></div></div>
+          <div class="stats-grid stats-grid-large">
+            <article class="stat-card"><span class="stat-icon blue">▧</span><span data-i18n="filesScanned">File đã quét</span><strong id="dashboard-files">0</strong></article>
+            <article class="stat-card"><span class="stat-icon violet">⧉</span><span data-i18n="duplicateGroups">Nhóm trùng</span><strong id="dashboard-groups">0</strong></article>
+            <article class="stat-card"><span class="stat-icon amber">▤</span><span data-i18n="duplicateFiles">File trùng</span><strong id="dashboard-duplicates">0</strong></article>
+            <article class="stat-card"><span class="stat-icon green">↗</span><span data-i18n="recoverable">Có thể thu hồi</span><strong id="dashboard-reclaimable">0 B</strong></article>
+          </div>
+          <div class="dashboard-insights">
+            <article class="card insight-card"><h3 data-i18n="duplicatesByKind">Duplicates by file type</h3><div id="dashboard-kind-stats" class="kind-stats"></div></article>
+            <article class="card insight-card"><h3 data-i18n="topDuplicateFolders">Folders with most duplicate files</h3><ol id="dashboard-top-dirs" class="top-dirs"></ol></article>
+          </div>
+          <div id="dashboard-empty-card" class="card empty-card"><span class="empty-graphic" aria-hidden="true">◌</span><h3 data-i18n="dashboardEmptyTitle">Bắt đầu bằng một lần quét</h3><p data-i18n="dashboardEmptyText">Thống kê sẽ xuất hiện tại đây sau khi hoàn tất quét.</p><button class="button button-secondary" data-go-scan type="button" data-i18n="goToScan">Đi tới quét</button></div>
+        </section>
+
+        <section class="view-panel" id="view-groups">
+          <div class="section-heading"><div><h2 data-i18n="groupsHeading">Nhóm file trùng</h2><p data-i18n="groupsHelp">Các nhóm được xác minh byte-for-byte</p></div><label class="search-box"><span aria-hidden="true">⌕</span><input id="group-search" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="Tìm tên hoặc đường dẫn..." /></label></div>
+          <div class="group-filters">
+            <label><span data-i18n="filterKind">Loại file</span><select id="group-kind"><option value="" data-i18n="allKinds">Tất cả</option><option value="image" data-i18n="kindImage">Hình ảnh</option><option value="video" data-i18n="kindVideo">Video</option><option value="document" data-i18n="kindDocument">Tài liệu</option><option value="audio" data-i18n="kindAudio">Âm thanh</option><option value="archive" data-i18n="kindArchive">Tệp nén</option><option value="other" data-i18n="kindOther">Khác</option></select></label>
+            <label><span data-i18n="sortGroups">Sắp xếp</span><select id="group-sort"><option value="reclaimableDesc" data-i18n="sortReclaimable">Dung lượng thu hồi</option><option value="countDesc" data-i18n="sortCount">Số bản</option><option value="sizeDesc" data-i18n="sortSize">Dung lượng file</option><option value="name" data-i18n="sortName">Tên</option></select></label>
+            <label><span data-i18n="filterDirectory">Thư mục chứa</span><input id="group-directory" type="text" data-i18n-placeholder="directoryPlaceholder" placeholder="Lọc theo đường dẫn thư mục" /></label>
+            <label><span data-i18n="minSize">Dung lượng tối thiểu</span><input id="group-min-size" type="number" min="0" data-i18n-placeholder="bytesPlaceholder" placeholder="bytes" /></label>
+            <label><span data-i18n="maxSize">Dung lượng tối đa</span><input id="group-max-size" type="number" min="0" data-i18n-placeholder="bytesPlaceholder" placeholder="bytes" /></label>
+          </div>
+          <div class="group-summary" id="group-summary"></div>
+          <div class="group-exports"><button id="export-groups-csv" class="button button-quiet" type="button" data-i18n="exportCsv">Export CSV</button><button id="export-groups-json" class="button button-quiet" type="button" data-i18n="exportJson">Export JSON</button></div>
+          <p id="export-status" class="muted hidden" role="status"></p>
+          <div id="export-error" class="alert hidden" role="status"></div>
+          <p id="groups-stale-notice" class="muted hidden" data-i18n="groupsNeedRescan"></p>
+          <div id="groups-viewport" class="groups-viewport"><div id="groups-list" class="groups-list"></div></div>
+          <div id="selection-bar" class="selection-bar hidden">
+            <span id="selected-file-count"></span>
+            <label><span data-i18n="cleanupAction">Cleanup method</span><select id="cleanup-action"><option value="recycle" data-i18n="actionRecycle">Recycle bin</option><option value="quarantine" data-i18n="actionQuarantine">Same-drive quarantine</option><option value="permanent" data-i18n="actionPermanent">Permanent delete</option></select></label>
+            <button id="review-cleanup-plan" class="button button-primary" type="button" data-i18n="reviewCleanupPlan">Review plan</button>
+            <button id="clear-selection" class="button button-quiet" type="button" data-i18n="clearSelection">Clear selection</button>
+          </div>
+          <div class="group-pagination"><button id="groups-previous" class="button button-quiet" type="button" data-i18n="previousPage">Trước</button><span id="groups-page-info"></span><button id="groups-next" class="button button-quiet" type="button" data-i18n="nextPage">Tiếp</button></div>
+          <div id="groups-empty" class="card empty-card"><span class="empty-graphic" aria-hidden="true">⌕</span><h3 id="groups-empty-title" data-i18n="groupsEmptyTitle">Chưa có nhóm trùng</h3><p id="groups-empty-description" data-i18n="groupsEmptyText">Chọn thư mục và bắt đầu quét để tìm các bản sao chính xác.</p><button class="button button-secondary" data-go-scan type="button" data-i18n="goToScan">Đi tới quét</button></div>
+        </section>
+
+        <section class="view-panel" id="view-settings">
+          <div class="section-heading"><div><h2 data-i18n="settingsHeading">Cài đặt</h2><p data-i18n="settingsHelp">Cấu hình cách xử lý file trùng an toàn.</p></div></div>
+          <article class="card settings-card">
+            <label><span data-i18n="defaultCleanupAction">Cách dọn mặc định</span><select id="default-cleanup-action"><option value="recycle" data-i18n="actionRecycle">Thùng rác</option><option value="quarantine" data-i18n="actionQuarantine">Cách ly trên cùng ổ</option><option value="permanent" data-i18n="actionPermanent">Xóa vĩnh viễn</option></select></label>
+            <label class="checkbox-control"><input id="allow-permanent-delete" type="checkbox" /><span data-i18n="allowPermanentDelete">Cho phép bật xóa vĩnh viễn (vẫn cần xác nhận lần hai)</span></label>
+            <label><span data-i18n="protectedDirectories">Thư mục được bảo vệ</span><textarea id="protected-directories" rows="5" spellcheck="false"></textarea></label>
+            <div class="card-footer"><span class="safe-note" data-i18n="protectedDirectoriesHelp">Mỗi dòng là một đường dẫn; các file trong đó không được đưa vào kế hoạch dọn.</span><button id="save-cleanup-settings" class="button button-primary" type="button" data-i18n="saveSettings">Lưu cài đặt</button></div>
+          </article>
+        </section>
+
+        <section class="view-panel" id="view-action-log">
+          <div class="section-heading"><div><h2 data-i18n="actionLogHeading">Nhật ký thao tác</h2><p data-i18n="actionLogHelp">Nhật ký được ghi bền trước khi thực hiện từng thao tác.</p></div><button id="refresh-action-log" class="button button-quiet" type="button" data-i18n="refreshDrives">Làm mới</button></div>
+          <div class="card action-log-card">
+            <div class="action-log-scroll"><table><thead><tr><th data-i18n="logTime">Thời điểm</th><th data-i18n="logAction">Thao tác</th><th data-i18n="logStatus">Trạng thái</th><th data-i18n="logPath">Đường dẫn</th><th data-i18n="logError">Lỗi</th></tr></thead><tbody id="action-log-rows"></tbody></table></div>
+            <div class="group-pagination"><button id="action-log-previous" class="button button-quiet" type="button" data-i18n="previousPage">Trước</button><span id="action-log-page-info"></span><button id="action-log-next" class="button button-quiet" type="button" data-i18n="nextPage">Tiếp</button></div>
+          </div>
+        </section>
+
+        <section class="view-panel" id="view-about">
+          <div class="section-heading"><div><h2 data-i18n="aboutHeading">Giới thiệu DupCleaner</h2><p data-i18n="aboutHelp">Công cụ portable giúp tìm file trùng an toàn.</p></div></div>
+          <article class="card about-card"><span class="brand-mark large" aria-hidden="true">D</span><h3>DupCleaner</h3><p data-i18n="aboutDescription">So sánh file theo nội dung chính xác, không dựa vào tên hoặc ngày sửa. Ứng dụng chỉ đọc file và không gửi dữ liệu ra ngoài.</p><div class="about-meta"><span data-i18n="versionLabel">Phiên bản</span><strong id="about-version">0.1.0</strong></div><div class="about-meta"><span data-i18n="developerLabel">Nhà phát triển</span><strong>Developed by GiangNV</strong></div></article>
+        </section>
+      </main>
+    </div>
+    <dialog id="cleanup-dialog" class="cleanup-dialog">
+      <div class="cleanup-dialog-heading"><h2 data-i18n="cleanupPlanHeading">Review cleanup plan</h2><button id="close-cleanup-dialog" class="button button-quiet" type="button" data-i18n-aria-label="closeDialog" aria-label="Close">×</button></div>
+      <p id="cleanup-plan-summary" class="muted"></p>
+      <ul id="cleanup-plan-items" class="cleanup-plan-items"></ul>
+      <div id="cleanup-result" class="alert hidden" role="status"></div>
+      <ul id="cleanup-failures" class="cleanup-plan-items hidden"></ul>
+      <p id="rescan-notice" class="muted hidden" data-i18n="rescanToRefresh"></p>
+      <div class="cleanup-dialog-actions"><button id="cancel-cleanup-plan" class="button button-quiet" type="button" data-i18n="cancelPlan">Cancel</button><button id="execute-cleanup-plan" class="button button-primary" type="button" data-i18n="executePlan">Execute plan</button></div>
+    </dialog>
+  </body>
+</html>

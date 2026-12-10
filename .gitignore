@@ -1,0 +1,6 @@
+/target/
+/src-tauri/target/
+/data/
+*.db
+*.db-shm
+*.db-wal
