@@ -1,4 +1,5 @@
-use crate::actions::{build_plan, is_protected, CleanupPlan, PlanRequest};
+use crate::actions::{build_plan, is_protected, CleanupPlan, PlanMode, PlanRequest};
+use crate::rules::apply_keep_rule;
 use crate::scan::{DuplicateGroup, FileKind, ScanResult, ScannedFile};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -506,7 +507,65 @@ impl Store {
     ) -> StoreResult<CleanupPlan> {
         let mut selected_by_group = BTreeMap::<String, Vec<String>>::new();
         let mut selected_ids = HashSet::new();
-        for file_id in &request.delete_file_ids {
+        let mut delete_file_ids = request.delete_file_ids.clone();
+        if request.mode == PlanMode::Folder {
+            let mut group_ids = Vec::new();
+            {
+                let mut statement = self.connection.prepare("SELECT id FROM duplicate_groups")?;
+                let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    group_ids.push(row?);
+                }
+            }
+            let folder_groups = group_ids
+                .iter()
+                .map(|group_id| {
+                    load_action_group_for_selection(&self.connection, group_id, &[], protected_dirs)
+                })
+                .collect::<StoreResult<Vec<_>>>()?;
+            let mut authorized_request = request.clone();
+            authorized_request.allow_permanent_delete = allow_permanent_delete;
+            let plan = build_plan(&folder_groups, &authorized_request, protected_dirs)?;
+            let plan_json = serde_json::to_string(&plan)?;
+            let transaction = self.connection.transaction()?;
+            transaction.execute(
+                "INSERT INTO plans (id, created_at_ms, action, plan_json, status)
+                 VALUES (?1, ?2, ?3, ?4, 'draft')",
+                params![
+                    plan.plan_id,
+                    unix_time_ms()?,
+                    action_name(plan.action),
+                    plan_json
+                ],
+            )?;
+            transaction.commit()?;
+            return Ok(plan);
+        }
+        if request.mode == PlanMode::Rule {
+            let rule = request.rule.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "rule cleanup mode requires keep rule settings",
+                )
+            })?;
+            let mut group_ids = Vec::new();
+            {
+                let mut statement = self.connection.prepare("SELECT id FROM duplicate_groups")?;
+                let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    group_ids.push(row?);
+                }
+            }
+            let groups = group_ids
+                .iter()
+                .map(|group_id| {
+                    load_action_group_for_selection(&self.connection, group_id, &[], protected_dirs)
+                })
+                .collect::<StoreResult<Vec<_>>>()?;
+            delete_file_ids =
+                apply_keep_rule(&groups, rule.keep, &rule.preferred_dirs, protected_dirs);
+        }
+        for file_id in &delete_file_ids {
             if !selected_ids.insert(file_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -546,6 +605,7 @@ impl Store {
             })
             .collect::<StoreResult<Vec<_>>>()?;
         let mut authorized_request = request.clone();
+        authorized_request.delete_file_ids = delete_file_ids;
         authorized_request.allow_permanent_delete = allow_permanent_delete;
         let plan = build_plan(&groups, &authorized_request, protected_dirs)?;
         let plan_json = serde_json::to_string(&plan)?;
@@ -1174,6 +1234,9 @@ mod tests {
             .create_plan(
                 &PlanRequest {
                     delete_file_ids: vec![selected_file_id],
+                    mode: crate::actions::PlanMode::Manual,
+                    rule: None,
+                    folder: None,
                     action: crate::actions::CleanupAction::Recycle,
                     allow_permanent_delete: false,
                 },
@@ -1207,6 +1270,9 @@ mod tests {
             .create_plan(
                 &PlanRequest {
                     delete_file_ids: vec![selected_file_id.clone()],
+                    mode: crate::actions::PlanMode::Manual,
+                    rule: None,
+                    folder: None,
                     action: crate::actions::CleanupAction::Recycle,
                     allow_permanent_delete: false,
                 },
@@ -1223,6 +1289,9 @@ mod tests {
             .create_plan(
                 &PlanRequest {
                     delete_file_ids: vec![selected_file_id.clone()],
+                    mode: crate::actions::PlanMode::Manual,
+                    rule: None,
+                    folder: None,
                     action: crate::actions::CleanupAction::Recycle,
                     allow_permanent_delete: false,
                 },

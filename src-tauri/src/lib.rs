@@ -7,6 +7,7 @@ use dupcleaner_core::{
 use serde::Serialize;
 use std::fs::OpenOptions;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
@@ -60,6 +61,96 @@ struct DriveInfo {
 struct ExportFileInfo {
     path: String,
     records: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewFileInfo {
+    kind: &'static str,
+    size: u64,
+    text: Option<String>,
+}
+
+#[tauri::command]
+fn preview_file(path: String) -> Result<PreviewFileInfo, String> {
+    let path = Path::new(&path);
+    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("preview target is not a regular file".to_owned());
+    }
+    let size = metadata.len();
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let image = matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    );
+    if image {
+        return Ok(PreviewFileInfo {
+            kind: "image",
+            size,
+            text: None,
+        });
+    }
+    let text_extension = matches!(
+        extension.as_str(),
+        "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "xml"
+            | "log"
+            | "html"
+            | "css"
+            | "js"
+            | "rs"
+            | "toml"
+            | "ini"
+            | "cfg"
+    );
+    if !text_extension {
+        return Err("file type does not support preview".to_owned());
+    }
+    if size > 512 * 1024 {
+        return Err("text preview is limited to 512 KiB".to_owned());
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(PreviewFileInfo {
+        kind: "text",
+        size,
+        text: Some(text),
+    })
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    tauri_plugin_opener::open_path(Path::new(&path), None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn reveal_file(path: String) -> Result<(), String> {
+    let path = Path::new(&path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "file has no parent".to_owned())?;
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg("/select,")
+            .arg(path)
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        tauri_plugin_opener::open_path(parent, None::<&str>).map_err(|error| error.to_string())
+    }
 }
 
 #[tauri::command]
@@ -322,15 +413,12 @@ async fn export_list(
             .create_new(true)
             .open(&path)
             .map_err(|error| format!("could not create export file: {error}"))?;
-        let records = export_groups(
-            &data_store
-                .0
-                .lock()
-                .map_err(|_| "scan database lock was poisoned".to_owned())?,
-            format,
-            &mut file,
-        )
-        .map_err(|error| format!("could not export duplicate groups: {error}"))?;
+        let store = data_store
+            .0
+            .lock()
+            .map_err(|_| "scan database lock was poisoned".to_owned())?;
+        let records = export_groups(&store, format, &mut file)
+            .map_err(|error| format!("could not export duplicate groups: {error}"))?;
         file.sync_all()
             .map_err(|error| format!("could not sync export file: {error}"))?;
         Ok(ExportFileInfo {
@@ -530,7 +618,10 @@ pub fn run() {
             list_drives,
             pause_scan,
             resume_scan,
-            cancel_scan
+            cancel_scan,
+            preview_file,
+            open_file,
+            reveal_file
         ])
         .setup(|app| {
             let window = app

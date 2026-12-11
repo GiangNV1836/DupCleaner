@@ -160,6 +160,8 @@
           <div id="groups-viewport" class="groups-viewport"><div id="groups-list" class="groups-list"></div></div>
           <div id="selection-bar" class="selection-bar hidden">
             <span id="selected-file-count"></span>
+            <label><span data-i18n="keepRule">Keep rule</span><select id="keep-rule"><option value="" data-i18n="manualSelection">Manual selection</option><option value="oldest" data-i18n="keepOldest">Oldest</option><option value="newest" data-i18n="keepNewest">Newest</option><option value="shortestPath" data-i18n="keepShortest">Shortest path</option><option value="preferredDirs" data-i18n="keepPreferred">Preferred folders</option><option value="lexicographic" data-i18n="keepLexicographic">Lexicographic path</option></select></label>
+            <label><span data-i18n="preferredDirectories">Preferred folders</span><input id="preferred-directories" type="text" data-i18n-placeholder="preferredDirectoriesPlaceholder" placeholder="One path per line" /></label>
             <label><span data-i18n="cleanupAction">Cleanup method</span><select id="cleanup-action"><option value="recycle" data-i18n="actionRecycle">Recycle bin</option><option value="quarantine" data-i18n="actionQuarantine">Same-drive quarantine</option><option value="permanent" data-i18n="actionPermanent">Permanent delete</option></select></label>
             <button id="review-cleanup-plan" class="button button-primary" type="button" data-i18n="reviewCleanupPlan">Review plan</button>
             <button id="clear-selection" class="button button-quiet" type="button" data-i18n="clearSelection">Clear selection</button>
@@ -200,6 +202,13 @@
       <ul id="cleanup-failures" class="cleanup-plan-items hidden"></ul>
       <p id="rescan-notice" class="muted hidden" data-i18n="rescanToRefresh"></p>
       <div class="cleanup-dialog-actions"><button id="cancel-cleanup-plan" class="button button-quiet" type="button" data-i18n="cancelPlan">Cancel</button><button id="execute-cleanup-plan" class="button button-primary" type="button" data-i18n="executePlan">Execute plan</button></div>
+    </dialog>
+    <dialog id="preview-dialog" class="cleanup-dialog">
+      <div class="cleanup-dialog-heading"><h2 data-i18n="filePreview">File preview</h2><button id="close-preview-dialog" class="button button-quiet" type="button" data-i18n-aria-label="closeDialog" aria-label="Close">×</button></div>
+      <p id="preview-file-path" class="muted"></p>
+      <img id="preview-image" class="preview-image hidden" alt="" />
+      <pre id="preview-text" class="preview-text hidden"></pre>
+      <div class="cleanup-dialog-actions"><button id="preview-open-location" class="button button-quiet" type="button" data-i18n="openLocation">Open location</button><button id="preview-open-file" class="button button-primary" type="button" data-i18n="openFile">Open file</button></div>
     </dialog>
   </body>
 </html>

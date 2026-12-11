@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo build --release -p dupcleaner
+      - name: Package portable executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/dupcleaner.exe dist/DupCleaner.exe
+          Compress-Archive -Path dist/DupCleaner.exe -DestinationPath dist/DupCleaner-windows-x64.zip
+          (Get-FileHash dist/DupCleaner.exe -Algorithm SHA256).Hash.ToLower() |
+            Set-Content dist/DupCleaner.exe.sha256
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: gh release create "$env:RELEASE_TAG" dist/DupCleaner.exe dist/DupCleaner-windows-x64.zip dist/DupCleaner.exe.sha256 --generate-notes

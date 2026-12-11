@@ -41,6 +41,18 @@ dependencies are available) without an installer with:
 cargo build --release -p dupcleaner
 ```
 
+## GitHub Actions
+
+Pushes and pull requests run Linux core checks and Windows workspace checks.
+The Windows job uploads `DupCleaner.exe` as a workflow artifact. Pushing a
+version tag such as `v0.1.0` runs the Windows release workflow, which publishes
+the portable executable, a ZIP archive, and a SHA-256 file.
+
+For issue-driven work, use the **Implementation task** issue form with bounded
+acceptance criteria and assign the issue to GitHub Copilot coding agent. The
+agent instructions are in `.github/copilot-instructions.md`; review and merge
+its pull request only after required checks pass.
+
 ## Safety
 
 - The scanner never writes to, renames, or deletes scanned files.

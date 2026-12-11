@@ -1,0 +1,39 @@
+name: Implementation task
+description: A bounded engineering task suitable for GitHub Copilot coding agent
+title: "[task] "
+labels:
+  - enhancement
+body:
+  - type: textarea
+    id: objective
+    attributes:
+      label: Objective
+      description: Describe one independently deliverable change.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: List observable behavior and required safety guarantees.
+      placeholder: |
+        - [ ] ...
+        - [ ] ...
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Relevant files and boundaries
+      description: Include likely files and what must not change.
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation
+      description: Give exact test, lint, or build commands.
+      value: |
+        cargo fmt --check
+        cargo clippy --workspace -- -D warnings
+        cargo test --workspace
+    validations:
+      required: true

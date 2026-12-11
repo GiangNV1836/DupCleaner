@@ -347,11 +347,12 @@ where
             {
                 continue;
             }
+            let file_id = file_id_for_path(entry.path());
             by_size.entry(metadata.len()).or_default().push(Candidate {
                 path: entry.into_path(),
                 size: metadata.len(),
                 modified_ms,
-                file_id: file_id(&metadata),
+                file_id,
             });
             candidates_seen += 1;
 
@@ -871,17 +872,48 @@ pub(crate) fn file_id(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub(crate) fn file_id(metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
+pub(crate) fn file_id(file: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information).ok()?;
+    }
     Some((
-        u64::from(metadata.volume_serial_number()?),
-        metadata.file_index()?,
+        u64::from(information.dwVolumeSerialNumber),
+        (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
     ))
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn file_id(_metadata: &std::fs::Metadata) -> Option<(u64, u64)> {
+pub(crate) fn file_id(_file: &File) -> Option<(u64, u64)> {
     None
+}
+
+pub(crate) fn file_id_from_file(file: &File) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        file.metadata().ok().as_ref().and_then(file_id)
+    }
+    #[cfg(any(windows, not(unix)))]
+    {
+        file_id(file)
+    }
+}
+
+pub(crate) fn file_id_for_path(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        path.metadata().ok().as_ref().and_then(file_id)
+    }
+    #[cfg(any(windows, not(unix)))]
+    {
+        File::open(path).ok().as_ref().and_then(file_id_from_file)
+    }
 }
 
 #[cfg(windows)]

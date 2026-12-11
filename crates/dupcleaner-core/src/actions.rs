@@ -1,3 +1,4 @@
+use crate::rules::KeepRule;
 use crate::scan::{DuplicateGroup, ScannedFile};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -20,9 +21,48 @@ pub enum CleanupAction {
 pub struct PlanRequest {
     pub delete_file_ids: Vec<String>,
     #[serde(default)]
+    pub mode: PlanMode,
+    #[serde(default)]
+    pub rule: Option<PlanRule>,
+    #[serde(default)]
+    pub folder: Option<FolderRequest>,
+    #[serde(default)]
     pub action: CleanupAction,
     #[serde(default)]
     pub allow_permanent_delete: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanMode {
+    #[default]
+    Manual,
+    Rule,
+    Folder,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderDirection {
+    DeleteInTarget,
+    KeepInTarget,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRequest {
+    pub target: PathBuf,
+    pub direction: FolderDirection,
+    #[serde(default)]
+    pub delete_all_in_target: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRule {
+    pub keep: KeepRule,
+    #[serde(default)]
+    pub preferred_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -109,7 +149,7 @@ pub fn build_plan(
     request: &PlanRequest,
     protected_dirs: &[PathBuf],
 ) -> io::Result<CleanupPlan> {
-    if request.delete_file_ids.is_empty() {
+    if request.mode != PlanMode::Folder && request.delete_file_ids.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "cleanup plan must contain at least one file",
@@ -120,6 +160,121 @@ pub fn build_plan(
             io::ErrorKind::PermissionDenied,
             "permanent deletion is disabled in settings",
         ));
+    }
+
+    if request.mode == PlanMode::Folder {
+        let folder = request.folder.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder cleanup mode requires folder settings",
+            )
+        })?;
+        let mut items = Vec::new();
+        let mut reclaimable_bytes = 0u64;
+        for group in groups {
+            if !group.verified {
+                continue;
+            }
+            let in_target = group
+                .files
+                .iter()
+                .filter(|file| {
+                    Path::new(&file.path).starts_with(&folder.target)
+                        && !crate::scan::is_system_path(Path::new(&file.path))
+                })
+                .collect::<Vec<_>>();
+            let outside = group
+                .files
+                .iter()
+                .filter(|file| {
+                    !Path::new(&file.path).starts_with(&folder.target)
+                        && !crate::scan::is_system_path(Path::new(&file.path))
+                })
+                .collect::<Vec<_>>();
+
+            let (deletes, keeper) = match folder.direction {
+                FolderDirection::DeleteInTarget => {
+                    if outside.is_empty() {
+                        if folder.delete_all_in_target {
+                            let protected_keeper = in_target
+                                .iter()
+                                .copied()
+                                .find(|file| is_protected(&file.path, protected_dirs))
+                                .or_else(|| in_target.first().copied());
+                            let Some(keeper) = protected_keeper else {
+                                continue;
+                            };
+                            let deletes = in_target
+                                .iter()
+                                .copied()
+                                .filter(|file| {
+                                    file.id != keeper.id
+                                        && !is_protected(&file.path, protected_dirs)
+                                })
+                                .collect::<Vec<_>>();
+                            (deletes, keeper)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        let keeper = outside
+                            .iter()
+                            .copied()
+                            .find(|file| is_protected(&file.path, protected_dirs))
+                            .or_else(|| outside.first().copied())
+                            .ok_or_else(|| violation("SR01_LAST_COPY"))?;
+                        let deletes = in_target
+                            .iter()
+                            .copied()
+                            .filter(|file| !is_protected(&file.path, protected_dirs))
+                            .collect::<Vec<_>>();
+                        (deletes, keeper)
+                    }
+                }
+                FolderDirection::KeepInTarget => {
+                    if in_target.is_empty() {
+                        continue;
+                    }
+                    let keeper = in_target
+                        .iter()
+                        .copied()
+                        .find(|file| is_protected(&file.path, protected_dirs))
+                        .or_else(|| in_target.first().copied())
+                        .ok_or_else(|| violation("SR01_LAST_COPY"))?;
+                    let deletes = outside
+                        .iter()
+                        .copied()
+                        .filter(|file| !is_protected(&file.path, protected_dirs))
+                        .collect::<Vec<_>>();
+                    (deletes, keeper)
+                }
+            };
+
+            for file in deletes {
+                reclaimable_bytes = reclaimable_bytes.saturating_add(file.size);
+                items.push(plan_item(group, file, keeper));
+            }
+        }
+        if items.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder cleanup plan contains no eligible files",
+            ));
+        }
+        items.sort_by(|left, right| left.path.cmp(&right.path));
+        return Ok(CleanupPlan {
+            plan_id: new_plan_id(
+                &items
+                    .iter()
+                    .map(|item| item.file_id.clone())
+                    .collect::<Vec<_>>(),
+            ),
+            action: request.action,
+            total_files: items.len(),
+            reclaimable_bytes,
+            items,
+            warnings: Vec::new(),
+        });
     }
 
     let selected = request
@@ -305,13 +460,15 @@ fn validate_item(item: &PlanItem) -> io::Result<()> {
     let mut keeper = File::open(keeper_path).map_err(|_| violation("SR01_LAST_COPY"))?;
     let opened_source_metadata = source.metadata()?;
     let opened_keeper_metadata = keeper.metadata().map_err(|_| violation("SR01_LAST_COPY"))?;
-    validate_open_metadata(
+    validate_open_file(
+        &source,
         &opened_source_metadata,
         item.size,
         item.modified_ms,
         item.file_identity.as_deref(),
     )?;
-    validate_open_metadata(
+    validate_open_file(
+        &keeper,
         &opened_keeper_metadata,
         item.keep_size,
         item.keep_modified_ms,
@@ -340,13 +497,15 @@ fn validate_item(item: &PlanItem) -> io::Result<()> {
     if hasher.finalize().to_hex().as_str() != item.hash {
         return Err(violation("SR04_STALE_FILE"));
     }
-    validate_open_metadata(
+    validate_open_file(
+        &source,
         &source.metadata()?,
         item.size,
         item.modified_ms,
         item.file_identity.as_deref(),
     )?;
-    validate_open_metadata(
+    validate_open_file(
+        &keeper,
         &keeper.metadata().map_err(|_| violation("SR01_LAST_COPY"))?,
         item.keep_size,
         item.keep_modified_ms,
@@ -375,14 +534,37 @@ fn check_metadata(
     if crate::scan::is_reparse_metadata(&metadata) || !metadata.is_file() {
         return Err(violation("SR04_STALE_FILE"));
     }
-    validate_open_metadata(&metadata, size, modified_ms, file_identity)?;
+    validate_metadata(
+        &metadata,
+        size,
+        modified_ms,
+        crate::scan::file_id_for_path(path).map(|(volume, index)| format!("{volume}:{index}")),
+        file_identity,
+    )?;
     Ok(metadata)
 }
 
-fn validate_open_metadata(
+fn validate_open_file(
+    file: &File,
     metadata: &Metadata,
     size: u64,
     modified_ms: Option<u128>,
+    file_identity: Option<&str>,
+) -> io::Result<()> {
+    validate_metadata(
+        metadata,
+        size,
+        modified_ms,
+        crate::scan::file_id_from_file(file).map(|(volume, index)| format!("{volume}:{index}")),
+        file_identity,
+    )
+}
+
+fn validate_metadata(
+    metadata: &Metadata,
+    size: u64,
+    modified_ms: Option<u128>,
+    actual_file_identity: Option<String>,
     file_identity: Option<&str>,
 ) -> io::Result<()> {
     let actual_modified_ms = metadata
@@ -390,8 +572,6 @@ fn validate_open_metadata(
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_millis());
-    let actual_file_identity =
-        crate::scan::file_id(metadata).map(|(volume, index)| format!("{volume}:{index}"));
     if metadata.len() != size
         || actual_modified_ms != modified_ms
         || actual_file_identity.as_deref() != file_identity
@@ -568,6 +748,9 @@ mod tests {
     fn request(ids: &[&str]) -> PlanRequest {
         PlanRequest {
             delete_file_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+            mode: PlanMode::Manual,
+            rule: None,
+            folder: None,
             action: CleanupAction::Recycle,
             allow_permanent_delete: false,
         }
@@ -580,6 +763,33 @@ mod tests {
         assert_eq!(plan.total_files, 2);
         assert_eq!(plan.reclaimable_bytes, 24);
         assert!(plan.items.iter().all(|item| item.keep_file_id == "file-2"));
+    }
+
+    #[test]
+    fn folder_plan_deletes_target_only_and_never_protected_copies() {
+        let group = group(&["/target/a.bin", "/target/b.bin", "/keep/c.bin"]);
+        let mut request = request(&[]);
+        request.mode = PlanMode::Folder;
+        request.folder = Some(FolderRequest {
+            target: PathBuf::from("/target"),
+            direction: FolderDirection::DeleteInTarget,
+            delete_all_in_target: false,
+        });
+        let plan = build_plan(
+            std::slice::from_ref(&group),
+            &request,
+            &[PathBuf::from("/keep/c.bin")],
+        )
+        .unwrap();
+        assert_eq!(plan.total_files, 2);
+        assert!(plan
+            .items
+            .iter()
+            .all(|item| item.path.starts_with("/target")));
+        assert!(plan
+            .items
+            .iter()
+            .all(|item| item.keep_path == "/keep/c.bin"));
     }
 
     #[test]
