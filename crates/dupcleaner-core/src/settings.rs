@@ -1,5 +1,5 @@
 use crate::actions::CleanupAction;
-use crate::scan::{FileKind, ScanOptions};
+use crate::scan::{FileKind, ScanMode, ScanOptions};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -16,6 +16,7 @@ pub struct AppSettings {
     pub recent_roots: Vec<String>,
     pub scan: ScanPreferences,
     pub cleanup: CleanupPreferences,
+    pub external_tools: Vec<ExternalTool>,
 }
 
 impl Default for AppSettings {
@@ -26,8 +27,17 @@ impl Default for AppSettings {
             recent_roots: Vec::new(),
             scan: ScanPreferences::default(),
             cleanup: CleanupPreferences::default(),
+            external_tools: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTool {
+    pub name: String,
+    pub executable: PathBuf,
+    pub arguments: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -51,6 +61,7 @@ impl Default for CleanupPreferences {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ScanPreferences {
+    pub mode: ScanMode,
     pub min_size: u64,
     pub max_size: Option<u64>,
     pub include_hidden: bool,
@@ -66,6 +77,7 @@ pub struct ScanPreferences {
 impl Default for ScanPreferences {
     fn default() -> Self {
         Self {
+            mode: ScanMode::default(),
             min_size: 1,
             max_size: None,
             include_hidden: false,
@@ -83,6 +95,7 @@ impl Default for ScanPreferences {
 impl From<&ScanOptions> for ScanPreferences {
     fn from(options: &ScanOptions) -> Self {
         Self {
+            mode: options.mode,
             min_size: options.min_size,
             max_size: options.max_size,
             include_hidden: options.include_hidden,
@@ -194,6 +207,30 @@ fn validate(settings: &AppSettings) -> io::Result<()> {
             "permanent cleanup cannot be the default while permanent deletion is disabled",
         ));
     }
+    if settings.external_tools.len() > 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at most 32 external tools can be configured",
+        ));
+    }
+    let mut tool_names = std::collections::HashSet::new();
+    for tool in &settings.external_tools {
+        let name = tool.name.trim().to_lowercase();
+        if name.is_empty()
+            || !tool.executable.is_absolute()
+            || !tool
+                .arguments
+                .iter()
+                .any(|argument| argument.contains("{path}"))
+            || tool.arguments.iter().any(|argument| argument.len() > 4096)
+            || !tool_names.insert(name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "external tools need a unique name, an absolute executable path, and {path} in their argument list",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -247,6 +284,30 @@ mod tests {
         settings.theme = "system".to_owned();
         assert!(store.save(settings).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn validates_external_tools_without_interpreting_shell_commands() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = SettingsStore::open(directory.path().join("config.json")).unwrap();
+        let mut settings = store.get().clone();
+        settings.external_tools = vec![ExternalTool {
+            name: "Viewer".to_owned(),
+            executable: PathBuf::from("/tools/viewer"),
+            arguments: vec!["--open".to_owned()],
+        }];
+        assert!(store.save(settings.clone()).is_err());
+
+        settings.external_tools[0]
+            .arguments
+            .push("{path}".to_owned());
+        store.save(settings).unwrap();
+        let reopened = SettingsStore::open(directory.path().join("config.json")).unwrap();
+        assert_eq!(reopened.get().external_tools.len(), 1);
+        assert_eq!(
+            reopened.get().external_tools[0].arguments,
+            ["--open", "{path}"]
+        );
     }
 
     #[test]

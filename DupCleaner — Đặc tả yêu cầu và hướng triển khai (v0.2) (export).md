@@ -186,10 +186,11 @@ SQLite, file `data/cache.db`:
 | `scans` | id, started\_at, finished\_at, status, mode, roots\_json, options\_json |
 | `files` | id, scan\_id, path, size, mtime\_ns, file\_id, volume\_serial, head\_tail\_hash, full\_hash, signature, protected |
 | `groups` | id, scan\_id, hash, size, file\_count, reclaimable\_bytes, verified |
+| `file_hash_cache` | path, size, mtime\_ns, file\_id, full\_hash, verified\_group |
 | `plans` | id, created\_at, mode, action, items\_json, status (draft, executed, expired) |
 | `action_log` | id, ts, plan\_id, path, hash, action, result, error |
 
-Khóa cache là bộ bốn (path, size, mtime\_ns, file\_id); đổi một trong bốn thì xử lý lại. `action_log` ghi trước khi thực thi (SR-09), dùng chế độ ghi bền (WAL, đồng bộ khi commit).
+Khóa cache là bộ bốn (path, size, mtime\_ns, file\_id); đổi một trong bốn thì xử lý lại. Hash BLAKE3 và trạng thái xác minh được tái sử dụng cho nhóm file có fingerprint không đổi; cache được lưu trong cùng giao dịch với kết quả quét. `action_log` ghi trước khi thực thi (SR-09), dùng chế độ ghi bền (WAL, đồng bộ khi commit).
 
 ### 7.4 Cài đặt (`data/config.json`)
 
@@ -317,6 +318,13 @@ PlanRequest    { mode: Manual|Rule|Folder, deleteFileIds, rule: { keep, preferre
                  folder: { target, direction: DeleteInTarget|KeepInTarget }, action: Recycle|Permanent|Quarantine }
 CleanupPlan    { planId, items: [ { fileId, path, keepFileId } ], totalFiles, reclaimableBytes, warnings }
 ExecutionResult{ executed, failed: [ { path, code, message } ], reclaimedBytes, logId }
+RenameRequest  { path, newName }
+RenamePlan     { planId, items: [ { fileId, path, targetPath, size, modifiedNs, fileIdentity } ] }
+rename_preview({ requests: [RenameRequest] }) -> RenamePlan
+rename_apply({ plan: RenamePlan }) -> { executed, failed: [ { path, error } ] }
+ExternalTool   { name, executable, arguments: [String] }
+run_external_tool({ toolName, paths: [String] }) -> startedProcessCount
+AppSettings.externalTools: [ExternalTool]; each argument is passed separately, {path} is replaced per selected file.
 
 PlanViolation: SR01_LAST_COPY | SR04_STALE_FILE | SR05_NOT_VERIFIED | SR06_SYSTEM_PATH
              | SR08_PROTECTED | SR11_NAME_ONLY | NO_RECYCLE_BIN

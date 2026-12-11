@@ -53,6 +53,8 @@ impl ScanControl {
 #[serde(rename_all = "camelCase")]
 pub struct ScanOptions {
     pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub mode: ScanMode,
     #[serde(default = "default_min_size")]
     pub min_size: u64,
     #[serde(default)]
@@ -73,6 +75,14 @@ pub struct ScanOptions {
     pub kinds: Vec<FileKind>,
     #[serde(default)]
     pub custom_extensions: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScanMode {
+    #[default]
+    Content,
+    Name,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -113,6 +123,7 @@ impl Default for ScanOptions {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            mode: ScanMode::default(),
             min_size: default_min_size(),
             max_size: None,
             include_hidden: false,
@@ -140,6 +151,25 @@ pub struct ScanProgress {
     pub candidates_processed: u64,
     pub elapsed_ms: u64,
     pub phase: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanCacheKey {
+    pub path: String,
+    pub size: u64,
+    pub modified_ns: Option<u128>,
+    pub file_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedFileHash {
+    pub key: ScanCacheKey,
+    pub full_hash: String,
+    pub verified_group: Option<String>,
+}
+
+pub trait ScanHashCache: Sync {
+    fn load_hashes(&self, keys: &[ScanCacheKey]) -> io::Result<Vec<CachedFileHash>>;
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -178,6 +208,8 @@ pub struct ScanResult {
     pub cancelled: bool,
     pub groups: Vec<DuplicateGroup>,
     pub errors: Vec<String>,
+    #[serde(skip)]
+    pub cache_entries: Vec<CachedFileHash>,
 }
 
 #[derive(Clone)]
@@ -185,10 +217,22 @@ struct Candidate {
     path: PathBuf,
     size: u64,
     modified_ms: Option<u128>,
+    modified_ns: Option<u128>,
     file_id: Option<(u64, u64)>,
 }
 
 impl Candidate {
+    fn cache_key(&self) -> ScanCacheKey {
+        ScanCacheKey {
+            path: self.path.to_string_lossy().into_owned(),
+            size: self.size,
+            modified_ns: self.modified_ns,
+            file_id: self
+                .file_id
+                .map(|(volume, index)| format!("{volume}:{index}")),
+        }
+    }
+
     fn public(&self) -> ScannedFile {
         let path = self.path.to_string_lossy().into_owned();
         ScannedFile {
@@ -215,6 +259,18 @@ where
 pub fn scan_with_control<F>(
     options: &ScanOptions,
     control: &ScanControl,
+    on_progress: F,
+) -> ScanResult
+where
+    F: FnMut(ScanProgress),
+{
+    scan_with_cache(options, control, None, on_progress)
+}
+
+pub fn scan_with_cache<F>(
+    options: &ScanOptions,
+    control: &ScanControl,
+    cache: Option<&dyn ScanHashCache>,
     mut on_progress: F,
 ) -> ScanResult
 where
@@ -222,6 +278,7 @@ where
 {
     let started_at = Instant::now();
     let mut by_size: HashMap<u64, Vec<Candidate>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<Candidate>> = HashMap::new();
     let mut errors = Vec::new();
     let mut files_seen = 0_u64;
     let mut bytes_seen = 0_u64;
@@ -336,6 +393,11 @@ where
                 .ok()
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|duration| duration.as_millis());
+            let modified_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos());
             if options
                 .modified_from
                 .is_some_and(|from| modified_ms.is_none_or(|value| value < from))
@@ -348,12 +410,23 @@ where
                 continue;
             }
             let file_id = file_id_for_path(entry.path());
-            by_size.entry(metadata.len()).or_default().push(Candidate {
+            let candidate = Candidate {
                 path: entry.into_path(),
                 size: metadata.len(),
                 modified_ms,
+                modified_ns,
                 file_id,
-            });
+            };
+            if options.mode == ScanMode::Name {
+                let name = candidate
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                by_name.entry(name).or_default().push(candidate);
+            } else {
+                by_size.entry(metadata.len()).or_default().push(candidate);
+            }
             candidates_seen += 1;
 
             if last_progress.elapsed() >= Duration::from_millis(100) {
@@ -369,6 +442,20 @@ where
             }
         }
         errors.extend(traversal_errors);
+    }
+
+    if options.mode == ScanMode::Name {
+        return scan_name_candidates(
+            by_name,
+            control,
+            cache,
+            started_at,
+            files_seen,
+            bytes_seen,
+            errors,
+            cancelled,
+            on_progress,
+        );
     }
 
     for candidates in by_size.values_mut() {
@@ -397,6 +484,7 @@ where
 
     let mut groups = Vec::new();
     let mut hash_errors = Vec::new();
+    let mut cache_entries = HashMap::new();
     let mut candidates_processed = 0_u64;
     let mut last_progress = Instant::now();
 
@@ -418,19 +506,12 @@ where
                 break;
             }
             let batch_size = batch.len() as u64;
-            let results = batch
-                .par_iter()
-                .map(|candidate| hash_file(&candidate.path, candidate.size, control))
-                .collect::<Vec<_>>();
-            for (candidate, result) in batch.into_iter().zip(results) {
-                match result {
-                    Ok(Some(hash)) => by_hash.entry(hash).or_default().push(candidate),
-                    Ok(None) => cancelled = true,
-                    Err(error) => {
-                        hash_errors.push(format!("{}: {error}", candidate.path.display()));
-                    }
-                }
+            let (hashed, batch_cancelled) =
+                hash_candidates(&batch, cache, control, &mut cache_entries, &mut hash_errors);
+            for (candidate, hash) in hashed {
+                by_hash.entry(hash).or_default().push(candidate);
             }
+            cancelled |= batch_cancelled;
             candidates_processed += batch_size;
             if last_progress.elapsed() >= Duration::from_millis(100) {
                 on_progress(ScanProgress {
@@ -472,6 +553,18 @@ where
             if same_hash.len() < 2 {
                 continue;
             }
+            let cached_group = same_hash
+                .first()
+                .and_then(|candidate| cache_entries.get(&candidate.cache_key().path))
+                .and_then(|entry| entry.verified_group.clone())
+                .filter(|group_id| {
+                    same_hash.iter().all(|candidate| {
+                        cache_entries
+                            .get(&candidate.cache_key().path)
+                            .and_then(|entry| entry.verified_group.as_ref())
+                            == Some(group_id)
+                    })
+                });
             let mut report_verification_progress = || {
                 verification_processed += 1;
                 if last_progress.elapsed() >= Duration::from_millis(100) {
@@ -486,18 +579,28 @@ where
                     last_progress = Instant::now();
                 }
             };
-            let (verified, was_cancelled) = verify_equal_contents(
-                &same_hash,
-                &mut hash_errors,
-                control,
-                &mut report_verification_progress,
-            );
+            let (verified, was_cancelled) = if cached_group.is_some() {
+                (vec![same_hash.clone()], false)
+            } else {
+                verify_equal_contents(
+                    &same_hash,
+                    &mut hash_errors,
+                    control,
+                    &mut report_verification_progress,
+                )
+            };
             cancelled |= was_cancelled;
             for identical in verified {
                 if identical.len() < 2 {
                     continue;
                 }
                 let hash = hash.to_hex().to_string();
+                let verified_group = verification_group_id(&identical);
+                for candidate in &identical {
+                    if let Some(entry) = cache_entries.get_mut(&candidate.cache_key().path) {
+                        entry.verified_group = Some(verified_group.clone());
+                    }
+                }
                 let id = format!("{hash}-{}", groups.len());
                 let files = identical
                     .iter()
@@ -545,6 +648,211 @@ where
     });
     errors.extend(hash_errors);
 
+    let verified_groups = groups
+        .iter()
+        .filter(|group| group.verified)
+        .collect::<Vec<_>>();
+    let duplicate_groups = verified_groups.len();
+    let duplicate_files = verified_groups.iter().map(|group| group.file_count).sum();
+    let reclaimable_bytes = verified_groups
+        .iter()
+        .map(|group| group.reclaimable_bytes)
+        .sum();
+    on_progress(ScanProgress {
+        files_seen,
+        bytes_seen,
+        candidates: candidate_count,
+        candidates_processed,
+        elapsed_ms: started_at.elapsed().as_millis() as u64,
+        phase: "complete".to_owned(),
+    });
+    ScanResult {
+        files_scanned: files_seen,
+        bytes_scanned: bytes_seen,
+        duplicate_groups,
+        duplicate_files,
+        reclaimable_bytes,
+        cancelled,
+        groups,
+        errors,
+        cache_entries: cache_entries.into_values().collect(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_name_candidates<F>(
+    mut by_name: HashMap<String, Vec<Candidate>>,
+    control: &ScanControl,
+    cache: Option<&dyn ScanHashCache>,
+    started_at: Instant,
+    files_seen: u64,
+    bytes_seen: u64,
+    mut errors: Vec<String>,
+    mut cancelled: bool,
+    mut on_progress: F,
+) -> ScanResult
+where
+    F: FnMut(ScanProgress),
+{
+    for candidates in by_name.values_mut() {
+        let mut known_file_ids = HashSet::new();
+        candidates.retain(|candidate| {
+            candidate
+                .file_id
+                .map(|identity| known_file_ids.insert(identity))
+                .unwrap_or(true)
+        });
+        candidates.sort_by(|left, right| left.path.cmp(&right.path));
+    }
+    let candidate_count = by_name
+        .values()
+        .filter(|files| files.len() > 1)
+        .map(|files| files.len() as u64)
+        .sum();
+    on_progress(ScanProgress {
+        files_seen,
+        bytes_seen,
+        candidates: candidate_count,
+        candidates_processed: 0,
+        elapsed_ms: started_at.elapsed().as_millis() as u64,
+        phase: "compare".to_owned(),
+    });
+
+    let mut groups = Vec::new();
+    let mut candidates_processed = 0_u64;
+    let mut last_progress = Instant::now();
+    let mut cache_entries = HashMap::new();
+    let mut names = by_name.into_iter().collect::<Vec<_>>();
+    names.sort_by(|left, right| left.0.cmp(&right.0));
+
+    for (name, candidates) in names.into_iter().filter(|(_, files)| files.len() > 1) {
+        if !control.wait_until_running() {
+            cancelled = true;
+            break;
+        }
+        let mut hashed = Vec::with_capacity(candidates.len());
+        for batch in candidates.chunks(64) {
+            let (batch_hashes, batch_cancelled) =
+                hash_candidates(batch, cache, control, &mut cache_entries, &mut errors);
+            hashed.extend(batch_hashes);
+            cancelled |= batch_cancelled;
+            candidates_processed += batch.len() as u64;
+            if last_progress.elapsed() >= Duration::from_millis(100) {
+                on_progress(ScanProgress {
+                    files_seen,
+                    bytes_seen,
+                    candidates: candidate_count,
+                    candidates_processed,
+                    elapsed_ms: started_at.elapsed().as_millis() as u64,
+                    phase: "compare".to_owned(),
+                });
+                last_progress = Instant::now();
+            }
+            if cancelled {
+                break;
+            }
+        }
+        if hashed.len() < 2 {
+            continue;
+        }
+
+        let all_hashes_match = hashed.iter().all(|(_, hash)| hash == &hashed[0].1);
+        let all_sizes_match = hashed
+            .iter()
+            .all(|(candidate, _)| candidate.size == hashed[0].0.size);
+        let mut verified_files = Vec::new();
+        if all_hashes_match && all_sizes_match {
+            let same_hash = hashed
+                .iter()
+                .map(|(candidate, _)| candidate.clone())
+                .collect::<Vec<_>>();
+            let cached_group = same_hash
+                .first()
+                .and_then(|candidate| cache_entries.get(&candidate.cache_key().path))
+                .and_then(|entry| entry.verified_group.clone())
+                .filter(|group_id| {
+                    same_hash.iter().all(|candidate| {
+                        cache_entries
+                            .get(&candidate.cache_key().path)
+                            .and_then(|entry| entry.verified_group.as_ref())
+                            == Some(group_id)
+                    })
+                });
+            let (partitions, was_cancelled) = if cached_group.is_some() {
+                (vec![same_hash.clone()], false)
+            } else {
+                verify_equal_contents(&same_hash, &mut errors, control, || {})
+            };
+            cancelled |= was_cancelled;
+            if partitions.len() == 1 && partitions[0].len() == same_hash.len() {
+                verified_files = partitions.into_iter().next().unwrap_or_default();
+            }
+        }
+
+        let verified = !verified_files.is_empty();
+        let files = if verified {
+            verified_files
+        } else {
+            hashed
+                .iter()
+                .map(|(candidate, _)| candidate.clone())
+                .collect()
+        };
+        if files.len() < 2 {
+            continue;
+        }
+        if verified {
+            let verified_group = verification_group_id(&files);
+            for candidate in &files {
+                if let Some(entry) = cache_entries.get_mut(&candidate.cache_key().path) {
+                    entry.verified_group = Some(verified_group.clone());
+                }
+            }
+        }
+        let mut scanned_files = files
+            .iter()
+            .map(|candidate| scanned_file_with_signature(candidate, &mut errors))
+            .collect::<Vec<_>>();
+        scanned_files.sort_by(|left, right| left.path.cmp(&right.path));
+        let size = if files
+            .iter()
+            .all(|candidate| candidate.size == files[0].size)
+        {
+            files[0].size
+        } else {
+            0
+        };
+        let hash = if verified {
+            hashed[0].1.to_hex().to_string()
+        } else {
+            format!("same-name:{name}")
+        };
+        let reclaimable_bytes = if verified {
+            size.saturating_mul((files.len() - 1) as u64)
+        } else {
+            0
+        };
+        groups.push(DuplicateGroup {
+            id: blake3::hash(name.as_bytes()).to_hex().to_string(),
+            hash,
+            size,
+            file_count: files.len(),
+            reclaimable_bytes,
+            verified,
+            kind: FileKind::from_path(&files[0].path),
+            files: scanned_files,
+        });
+        if cancelled {
+            break;
+        }
+    }
+
+    groups.sort_by(|left, right| {
+        right
+            .reclaimable_bytes
+            .cmp(&left.reclaimable_bytes)
+            .then_with(|| left.files[0].path.cmp(&right.files[0].path))
+    });
     let duplicate_files = groups.iter().map(|group| group.file_count).sum();
     let reclaimable_bytes = groups.iter().map(|group| group.reclaimable_bytes).sum();
     on_progress(ScanProgress {
@@ -564,7 +872,112 @@ where
         cancelled,
         groups,
         errors,
+        cache_entries: cache_entries.into_values().collect(),
     }
+}
+
+fn scanned_file_with_signature(candidate: &Candidate, errors: &mut Vec<String>) -> ScannedFile {
+    let mut file = candidate.public();
+    match detect_signature(&candidate.path) {
+        Ok(Some(signature)) => {
+            file.extension_mismatch = !signature_matches_extension(signature, &candidate.path);
+            file.signature = Some(signature.to_owned());
+        }
+        Ok(None) => {}
+        Err(error) => errors.push(format!(
+            "{}: could not read file signature: {error}",
+            candidate.path.display()
+        )),
+    }
+    file
+}
+
+fn hash_candidates(
+    candidates: &[Candidate],
+    cache: Option<&dyn ScanHashCache>,
+    control: &ScanControl,
+    cache_entries: &mut HashMap<String, CachedFileHash>,
+    errors: &mut Vec<String>,
+) -> (Vec<(Candidate, blake3::Hash)>, bool) {
+    let keys = candidates
+        .iter()
+        .map(Candidate::cache_key)
+        .collect::<Vec<_>>();
+    let cached = match cache {
+        Some(cache) => match cache.load_hashes(&keys) {
+            Ok(entries) => entries,
+            Err(error) => {
+                errors.push(format!("could not read scan hash cache: {error}"));
+                Vec::new()
+            }
+        },
+        None => Vec::new(),
+    };
+    let mut cached_by_path = cached
+        .into_iter()
+        .map(|entry| (entry.key.path.clone(), entry))
+        .collect::<HashMap<_, _>>();
+    let mut hashed = Vec::with_capacity(candidates.len());
+    let mut pending = Vec::new();
+    for candidate in candidates {
+        let key = candidate.cache_key();
+        let cached = cached_by_path
+            .remove(&key.path)
+            .filter(|entry| entry.key == key);
+        if let Some(entry) = cached {
+            match blake3::Hash::from_hex(&entry.full_hash) {
+                Ok(hash) => {
+                    cache_entries.insert(key.path, entry);
+                    hashed.push((candidate.clone(), hash));
+                    continue;
+                }
+                Err(error) => errors.push(format!(
+                    "{}: invalid cached BLAKE3 hash: {error}",
+                    candidate.path.display()
+                )),
+            }
+        }
+        pending.push(candidate.clone());
+    }
+
+    let results = pending
+        .par_iter()
+        .map(|candidate| hash_file(&candidate.path, candidate.size, control))
+        .collect::<Vec<_>>();
+    let mut cancelled = false;
+    for (candidate, result) in pending.into_iter().zip(results) {
+        match result {
+            Ok(Some(hash)) => {
+                let key = candidate.cache_key();
+                cache_entries.insert(
+                    key.path.clone(),
+                    CachedFileHash {
+                        key,
+                        full_hash: hash.to_hex().to_string(),
+                        verified_group: None,
+                    },
+                );
+                hashed.push((candidate, hash));
+            }
+            Ok(None) => cancelled = true,
+            Err(error) => errors.push(format!("{}: {error}", candidate.path.display())),
+        }
+    }
+    (hashed, cancelled)
+}
+
+fn verification_group_id(candidates: &[Candidate]) -> String {
+    let mut paths = candidates
+        .iter()
+        .map(|candidate| candidate.cache_key().path)
+        .collect::<Vec<_>>();
+    paths.sort();
+    let mut hasher = blake3::Hasher::new();
+    for path in paths {
+        hasher.update(path.as_bytes());
+        hasher.update(&[0]);
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 fn hash_file(path: &Path, size: u64, control: &ScanControl) -> io::Result<Option<blake3::Hash>> {
@@ -956,6 +1369,47 @@ fn is_hidden(_path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemoryScanCache(Mutex<Vec<CachedFileHash>>);
+
+    impl ScanHashCache for MemoryScanCache {
+        fn load_hashes(&self, keys: &[ScanCacheKey]) -> io::Result<Vec<CachedFileHash>> {
+            let entries = self
+                .0
+                .lock()
+                .map_err(|_| io::Error::other("test cache lock was poisoned"))?;
+            Ok(entries
+                .iter()
+                .filter(|entry| keys.contains(&entry.key))
+                .cloned()
+                .collect())
+        }
+    }
+
+    #[test]
+    fn cached_hashes_reuse_exactly_verified_duplicate_groups() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("first.txt"), b"same content").unwrap();
+        fs::write(directory.path().join("copy.txt"), b"same content").unwrap();
+        let options = ScanOptions {
+            roots: vec![directory.path().to_path_buf()],
+            ..ScanOptions::default()
+        };
+        let first = scan(&options, |_| {});
+        let cache = MemoryScanCache(Mutex::new(first.cache_entries.clone()));
+
+        let second = scan_with_cache(&options, &ScanControl::default(), Some(&cache), |_| {});
+
+        assert_eq!(second.groups.len(), 1);
+        assert!(second.groups[0].verified);
+        assert_eq!(first.groups[0].hash, second.groups[0].hash);
+        assert!(second
+            .cache_entries
+            .iter()
+            .all(|entry| entry.verified_group.is_some()));
+    }
 
     #[test]
     fn only_exactly_equal_files_are_grouped() {
@@ -979,6 +1433,42 @@ mod tests {
         assert_eq!(result.duplicate_files, 2);
         assert_eq!(result.reclaimable_bytes, 12);
         assert_eq!(result.groups[0].file_count, 2);
+    }
+
+    #[test]
+    fn name_mode_verifies_identical_copies_and_marks_different_contents_unsafe() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(first.join("Report.TXT"), b"same bytes").unwrap();
+        fs::write(second.join("report.txt"), b"same bytes").unwrap();
+
+        let identical = scan(
+            &ScanOptions {
+                roots: vec![directory.path().to_path_buf()],
+                mode: ScanMode::Name,
+                ..ScanOptions::default()
+            },
+            |_| {},
+        );
+        assert_eq!(identical.groups.len(), 1);
+        assert!(identical.groups[0].verified);
+        assert_eq!(identical.groups[0].reclaimable_bytes, 10);
+
+        fs::write(second.join("report.txt"), b"different").unwrap();
+        let different = scan(
+            &ScanOptions {
+                roots: vec![directory.path().to_path_buf()],
+                mode: ScanMode::Name,
+                ..ScanOptions::default()
+            },
+            |_| {},
+        );
+        assert_eq!(different.groups.len(), 1);
+        assert!(!different.groups[0].verified);
+        assert_eq!(different.groups[0].reclaimable_bytes, 0);
     }
 
     #[test]

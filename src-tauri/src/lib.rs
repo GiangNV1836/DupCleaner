@@ -1,13 +1,16 @@
 use dupcleaner_core::{
-    execute_plan as execute_cleanup_plan, export_groups, scan_with_control,
-    validate_execution_authorization, ActionLogPage, AppSettings, CleanupPlan, ExportFormat,
-    FilePage, GroupPage, GroupQuery, PlanRequest, ScanControl, ScanOptions, ScanPreferences,
-    ScanSummary, SettingsStore, Store, SystemFileOperator,
+    build_rename_plan, execute_plan as execute_cleanup_plan, execute_rename_plan, export_groups,
+    scan_with_cache, validate_execution_authorization, ActionLogPage, AppSettings, CachedFileHash,
+    CleanupPlan, ExportFormat, FilePage, FolderNode, GroupPage, GroupQuery, PlanRequest,
+    RenameExecution, RenamePlan, RenameRequest, ScanCacheKey, ScanControl, ScanHashCache,
+    ScanOptions, ScanPreferences, ScanSummary, SettingsStore, Store, SystemFileOperator,
+    SystemRenameOperator,
 };
 use serde::Serialize;
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, State};
@@ -34,6 +37,16 @@ struct ScanEvent<T> {
 
 #[derive(Clone)]
 struct DataStore(Arc<Mutex<Store>>);
+
+impl ScanHashCache for DataStore {
+    fn load_hashes(&self, keys: &[ScanCacheKey]) -> io::Result<Vec<CachedFileHash>> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("scan database lock was poisoned"))?
+            .get_cached_hashes(keys)
+            .map_err(|error| io::Error::other(error.to_string()))
+    }
+}
 
 #[derive(Clone)]
 struct ConfigStore(Arc<Mutex<SettingsStore>>);
@@ -154,6 +167,151 @@ fn reveal_file(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn rename_preview(
+    requests: Vec<RenameRequest>,
+    data_store: State<'_, DataStore>,
+) -> Result<RenamePlan, String> {
+    let plan = build_rename_plan(&requests).map_err(|error| error.to_string())?;
+    data_store
+        .0
+        .lock()
+        .map_err(|_| "scan database lock was poisoned".to_owned())?
+        .save_rename_plan(&plan)
+        .map_err(|error| error.to_string())?;
+    Ok(plan)
+}
+
+#[tauri::command]
+async fn rename_apply(
+    plan: RenamePlan,
+    data_store: State<'_, DataStore>,
+) -> Result<RenameExecution, String> {
+    let data_store = data_store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut store = data_store
+            .0
+            .lock()
+            .map_err(|_| "scan database lock was poisoned".to_owned())?;
+        store
+            .start_rename_execution(&plan)
+            .map_err(|error| error.to_string())?;
+        let result = execute_rename_plan(&plan, &SystemRenameOperator, |item, outcome| {
+            store
+                .record_action_result(&plan.plan_id, &item.file_id, outcome)
+                .map_err(|error| io::Error::other(error.to_string()))
+        })
+        .map_err(|error| error.to_string())?;
+        store
+            .finish_execution(&plan.plan_id)
+            .map_err(|error| error.to_string())?;
+        Ok(result)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn run_external_tool(
+    tool_name: String,
+    paths: Vec<String>,
+    config_store: State<'_, ConfigStore>,
+) -> Result<usize, String> {
+    if paths.is_empty() || paths.len() > 64 {
+        return Err("select between 1 and 64 files for the external tool".to_owned());
+    }
+    let tool = config_store
+        .0
+        .lock()
+        .map_err(|_| "settings lock was poisoned".to_owned())?
+        .get()
+        .external_tools
+        .iter()
+        .find(|tool| tool.name == tool_name)
+        .cloned()
+        .ok_or_else(|| "external tool is not configured".to_owned())?;
+    let executable_metadata =
+        std::fs::symlink_metadata(&tool.executable).map_err(|error| error.to_string())?;
+    if !tool.executable.is_absolute()
+        || !executable_metadata.is_file()
+        || is_reparse_metadata(&executable_metadata)
+    {
+        return Err("configured external tool must be a regular executable file".to_owned());
+    }
+    for ancestor in tool.executable.ancestors().skip(1) {
+        let metadata = std::fs::symlink_metadata(ancestor).map_err(|error| error.to_string())?;
+        if is_reparse_metadata(&metadata) {
+            return Err("configured external tool cannot traverse reparse points".to_owned());
+        }
+    }
+
+    for path in &paths {
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return Err("external tool paths must be absolute".to_owned());
+        }
+        for ancestor in path.ancestors() {
+            let metadata =
+                std::fs::symlink_metadata(ancestor).map_err(|error| error.to_string())?;
+            if is_reparse_metadata(&metadata) {
+                return Err("external tool paths cannot traverse reparse points".to_owned());
+            }
+        }
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || is_reparse_metadata(&metadata) {
+            return Err("external tool input must be a regular, non-reparse file".to_owned());
+        }
+    }
+
+    for path in &paths {
+        let mut command = Command::new(&tool.executable);
+        let path = Path::new(path).to_string_lossy();
+        let arguments = external_tool_arguments(&tool.arguments, &path);
+        command
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("could not start {}: {error}", tool.name))?;
+    }
+    Ok(paths.len())
+}
+
+fn external_tool_arguments(arguments: &[String], path: &str) -> Vec<String> {
+    arguments
+        .iter()
+        .map(|argument| argument.replace("{path}", path))
+        .collect()
+}
+
+fn is_reparse_metadata(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_tool_arguments;
+
+    #[test]
+    fn external_paths_remain_single_arguments_without_shell_interpretation() {
+        let arguments = vec!["--open={path}".to_owned(), "--literal".to_owned()];
+        assert_eq!(
+            external_tool_arguments(&arguments, r"C:\Files\a b; & c.txt"),
+            [r"--open=C:\Files\a b; & c.txt", "--literal"]
+        );
+    }
+}
+
+#[tauri::command]
 fn get_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
@@ -190,7 +348,7 @@ fn start_scan(
     let spawn_result = std::thread::Builder::new()
         .name("dupcleaner-scan".to_owned())
         .spawn(move || {
-            let result = scan_with_control(&options, &control, |progress| {
+            let result = scan_with_cache(&options, &control, Some(&data_store), |progress| {
                 if let Err(error) = app.emit(
                     "scan-progress",
                     ScanEvent {
@@ -270,6 +428,16 @@ fn get_group_files(
         .lock()
         .map_err(|_| "scan database lock was poisoned".to_owned())?
         .get_group_files(&group_id, page, page_size)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_children(path: String, data_store: State<'_, DataStore>) -> Result<Vec<FolderNode>, String> {
+    data_store
+        .0
+        .lock()
+        .map_err(|_| "scan database lock was poisoned".to_owned())?
+        .get_children(&path)
         .map_err(|error| error.to_string())
 }
 
@@ -609,8 +777,12 @@ pub fn run() {
             get_summary,
             get_groups,
             get_group_files,
+            get_children,
             build_plan,
             execute_plan,
+            rename_preview,
+            rename_apply,
+            run_external_tool,
             get_action_log,
             export_list,
             get_settings,

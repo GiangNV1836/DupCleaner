@@ -95,6 +95,45 @@ pub struct CleanupPlan {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RenameRequest {
+    pub path: PathBuf,
+    pub new_name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameItem {
+    pub file_id: String,
+    pub path: String,
+    pub target_path: String,
+    pub size: u64,
+    pub modified_ns: Option<u128>,
+    pub file_identity: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenamePlan {
+    pub plan_id: String,
+    pub items: Vec<RenameItem>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameFailure {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameExecution {
+    pub executed: usize,
+    pub failed: Vec<RenameFailure>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ActionFailure {
     pub path: String,
     pub code: String,
@@ -113,6 +152,35 @@ pub trait FileOperator {
     fn recycle(&self, path: &Path) -> io::Result<()>;
     fn quarantine(&self, path: &Path, plan_id: &str, file_id: &str) -> io::Result<()>;
     fn permanent_delete(&self, path: &Path) -> io::Result<()>;
+}
+
+pub trait RenameOperator {
+    fn rename_no_replace(&self, source: &Path, target: &Path) -> io::Result<()>;
+}
+
+pub struct SystemRenameOperator;
+
+impl RenameOperator for SystemRenameOperator {
+    fn rename_no_replace(&self, source: &Path, target: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            fs::rename(source, target)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::hard_link(source, target)?;
+            if let Err(error) = fs::remove_file(source) {
+                let cleanup = fs::remove_file(target);
+                return match cleanup {
+                    Ok(()) => Err(error),
+                    Err(cleanup_error) => Err(io::Error::other(format!(
+                        "{error}; failed to remove temporary target link: {cleanup_error}"
+                    ))),
+                };
+            }
+            Ok(())
+        }
+    }
 }
 
 pub struct SystemFileOperator;
@@ -144,6 +212,266 @@ impl FileOperator for SystemFileOperator {
     }
 }
 
+pub fn build_rename_plan(requests: &[RenameRequest]) -> io::Result<RenamePlan> {
+    if requests.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename plan must contain at least one file",
+        ));
+    }
+    let mut source_paths = HashSet::new();
+    let mut target_paths = HashSet::new();
+    let mut items = Vec::with_capacity(requests.len());
+    for request in requests {
+        if !request.path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename source path must be absolute",
+            ));
+        }
+        let source_metadata = fs::symlink_metadata(&request.path)?;
+        if !source_metadata.is_file() || crate::scan::is_reparse_metadata(&source_metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename source must be a regular, non-reparse file",
+            ));
+        }
+        ensure_no_reparse_ancestors(&request.path)?;
+        let source = request.path.canonicalize()?;
+        if crate::scan::is_system_path(&source) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "system files cannot be renamed",
+            ));
+        }
+        let parent = source.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "rename source has no parent")
+        })?;
+        validate_new_file_name(&request.new_name)?;
+        let target = parent.join(&request.new_name);
+        let normalized_source = normalize_rename_path(&source);
+        let normalized_target = normalize_rename_path(&target);
+        if normalized_source == normalized_target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "new filename is unchanged",
+            ));
+        }
+        if !source_paths.insert(normalized_source) || !target_paths.insert(normalized_target) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename plan contains duplicate source or target paths",
+            ));
+        }
+        ensure_target_absent(&target)?;
+        let metadata = fs::metadata(&source)?;
+        items.push(RenameItem {
+            file_id: blake3::hash(source.to_string_lossy().as_bytes())
+                .to_hex()
+                .to_string(),
+            path: source.to_string_lossy().into_owned(),
+            target_path: target.to_string_lossy().into_owned(),
+            size: metadata.len(),
+            modified_ns: modified_ns(&metadata),
+            file_identity: crate::scan::file_id_for_path(&source)
+                .map(|(volume, index)| format!("{volume}:{index}")),
+        });
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(
+        &SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            .to_le_bytes(),
+    );
+    for item in &items {
+        hasher.update(item.path.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(item.target_path.as_bytes());
+        hasher.update(&[0]);
+    }
+    Ok(RenamePlan {
+        plan_id: hasher.finalize().to_hex().to_string(),
+        items,
+    })
+}
+
+pub fn execute_rename_plan(
+    plan: &RenamePlan,
+    operator: &impl RenameOperator,
+    mut record_result: impl FnMut(&RenameItem, Result<(), &str>) -> io::Result<()>,
+) -> io::Result<RenameExecution> {
+    if plan.items.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename plan must contain at least one file",
+        ));
+    }
+    let mut executed = 0;
+    let mut failed = Vec::new();
+    for item in &plan.items {
+        let result = validate_rename_item(item).and_then(|()| {
+            operator.rename_no_replace(Path::new(&item.path), Path::new(&item.target_path))
+        });
+        match result {
+            Ok(()) => {
+                record_result(item, Ok(()))?;
+                executed += 1;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                record_result(item, Err(&message))?;
+                failed.push(RenameFailure {
+                    path: item.path.clone(),
+                    error: message,
+                });
+            }
+        }
+    }
+    Ok(RenameExecution { executed, failed })
+}
+
+fn validate_rename_item(item: &RenameItem) -> io::Result<()> {
+    let source = Path::new(&item.path);
+    let target = Path::new(&item.target_path);
+    ensure_no_reparse_ancestors(source)?;
+    let metadata = fs::symlink_metadata(source)?;
+    if !metadata.is_file() || crate::scan::is_reparse_metadata(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename source is no longer a regular, non-reparse file",
+        ));
+    }
+    if metadata.len() != item.size || modified_ns(&metadata) != item.modified_ns {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "rename source changed after preview",
+        ));
+    }
+    let source = source.canonicalize()?;
+    let parent = source.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "rename source has no parent")
+    })?;
+    validate_new_file_name(
+        target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid target filename")
+            })?,
+    )?;
+    if target.parent() != Some(parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename target must remain in the source directory",
+        ));
+    }
+    if crate::scan::is_system_path(&source) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "system files cannot be renamed",
+        ));
+    }
+    ensure_target_absent(target)?;
+    let current_identity =
+        crate::scan::file_id_for_path(&source).map(|(volume, index)| format!("{volume}:{index}"));
+    if item.file_identity != current_identity {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "rename source identity changed after preview",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_new_file_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0', '<', '>', '"', '|', '?', '*'])
+        || name.ends_with(['.', ' '])
+        || Path::new(name).file_name().and_then(|value| value.to_str()) != Some(name)
+        || is_reserved_windows_name(name)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "new name must be a single valid filename",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_target_absent(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "rename target already exists",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_no_reparse_ancestors(path: &Path) -> io::Result<()> {
+    for ancestor in path.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if crate::scan::is_reparse_metadata(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename path must not traverse symlinks or reparse points",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([' ', '.']);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn normalize_rename_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/").to_lowercase()
+}
+
+fn modified_ns(metadata: &Metadata) -> Option<u128> {
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_nanos())
+}
+
 pub fn build_plan(
     groups: &[DuplicateGroup],
     request: &PlanRequest,
@@ -169,28 +497,28 @@ pub fn build_plan(
                 "folder cleanup mode requires folder settings",
             )
         })?;
+        let target = validate_folder_target(&folder.target)?;
         let mut items = Vec::new();
         let mut reclaimable_bytes = 0u64;
         for group in groups {
             if !group.verified {
                 continue;
             }
-            let in_target = group
-                .files
-                .iter()
-                .filter(|file| {
-                    Path::new(&file.path).starts_with(&folder.target)
-                        && !crate::scan::is_system_path(Path::new(&file.path))
-                })
-                .collect::<Vec<_>>();
-            let outside = group
-                .files
-                .iter()
-                .filter(|file| {
-                    !Path::new(&file.path).starts_with(&folder.target)
-                        && !crate::scan::is_system_path(Path::new(&file.path))
-                })
-                .collect::<Vec<_>>();
+            let mut in_target = Vec::new();
+            let mut outside = Vec::new();
+            for file in &group.files {
+                let canonical_path = Path::new(&file.path)
+                    .canonicalize()
+                    .map_err(|_| violation("SR04_STALE_FILE"))?;
+                if crate::scan::is_system_path(&canonical_path) {
+                    continue;
+                }
+                if path_is_within(&canonical_path, &target) {
+                    in_target.push(file);
+                } else {
+                    outside.push(file);
+                }
+            }
 
             let (deletes, keeper) = match folder.direction {
                 FolderDirection::DeleteInTarget => {
@@ -357,6 +685,30 @@ pub fn build_plan(
         items,
         warnings: Vec::new(),
     })
+}
+
+fn validate_folder_target(target: &Path) -> io::Result<PathBuf> {
+    for ancestor in target.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(classify_io_error)?;
+        if crate::scan::is_reparse_metadata(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "folder cleanup target cannot traverse a reparse point",
+            ));
+        }
+    }
+    let metadata = fs::symlink_metadata(target).map_err(classify_io_error)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "folder cleanup target is not a directory",
+        ));
+    }
+    let canonical_target = target.canonicalize()?;
+    if crate::scan::is_system_path(&canonical_target) {
+        return Err(violation("SR06_SYSTEM_PATH"));
+    }
+    Ok(canonical_target)
 }
 
 pub fn validate_execution_authorization(
@@ -767,29 +1119,67 @@ mod tests {
 
     #[test]
     fn folder_plan_deletes_target_only_and_never_protected_copies() {
-        let group = group(&["/target/a.bin", "/target/b.bin", "/keep/c.bin"]);
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        let keep = directory.path().join("keep");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&keep).unwrap();
+        let paths = [
+            target.join("a.bin"),
+            target.join("b.bin"),
+            keep.join("c.bin"),
+        ];
+        for path in &paths {
+            fs::write(path, b"duplicate bytes").unwrap();
+        }
+        let path_strings = paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let group = group(&[
+            path_strings[0].as_str(),
+            path_strings[1].as_str(),
+            path_strings[2].as_str(),
+        ]);
         let mut request = request(&[]);
         request.mode = PlanMode::Folder;
         request.folder = Some(FolderRequest {
-            target: PathBuf::from("/target"),
+            target: target.clone(),
             direction: FolderDirection::DeleteInTarget,
             delete_all_in_target: false,
         });
-        let plan = build_plan(
-            std::slice::from_ref(&group),
-            &request,
-            &[PathBuf::from("/keep/c.bin")],
-        )
-        .unwrap();
+        let plan = build_plan(std::slice::from_ref(&group), &request, &[paths[2].clone()]).unwrap();
         assert_eq!(plan.total_files, 2);
         assert!(plan
             .items
             .iter()
-            .all(|item| item.path.starts_with("/target")));
+            .all(|item| Path::new(&item.path).starts_with(&target)));
         assert!(plan
             .items
             .iter()
-            .all(|item| item.keep_path == "/keep/c.bin"));
+            .all(|item| Path::new(&item.keep_path) == paths[2]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_plan_rejects_reparse_targets() {
+        let directory = tempfile::tempdir().unwrap();
+        let real_target = directory.path().join("real");
+        fs::create_dir(&real_target).unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+        let mut request = request(&[]);
+        request.mode = PlanMode::Folder;
+        request.folder = Some(FolderRequest {
+            target: link,
+            direction: FolderDirection::DeleteInTarget,
+            delete_all_in_target: false,
+        });
+
+        assert!(build_plan(&[], &request, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("reparse point"));
     }
 
     #[test]
@@ -928,5 +1318,76 @@ mod tests {
         let result = execute_plan(&plan, &operator, false, false, |_, _| Ok(())).unwrap();
         assert_eq!(result.failed[0].code, "SR04_STALE_FILE");
         assert!(operator.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_preview_and_execution_never_overwrite_existing_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("before.txt");
+        let target = directory.path().join("after.txt");
+        fs::write(&source, b"source").unwrap();
+        let plan = build_rename_plan(&[RenameRequest {
+            path: source.clone(),
+            new_name: "after.txt".to_owned(),
+        }])
+        .unwrap();
+        fs::write(&target, b"existing").unwrap();
+
+        let result = execute_rename_plan(&plan, &SystemRenameOperator, |_, _| Ok(())).unwrap();
+
+        assert_eq!(result.executed, 0);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(fs::read(&source).unwrap(), b"source");
+        assert_eq!(fs::read(&target).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn rename_rejects_stale_files_and_invalid_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("before.txt");
+        fs::write(&source, b"before").unwrap();
+        let plan = build_rename_plan(&[RenameRequest {
+            path: source.clone(),
+            new_name: "after.txt".to_owned(),
+        }])
+        .unwrap();
+        fs::write(&source, b"changed").unwrap();
+        let result = execute_rename_plan(&plan, &SystemRenameOperator, |_, _| Ok(())).unwrap();
+
+        assert_eq!(result.executed, 0);
+        assert_eq!(result.failed.len(), 1);
+        assert!(!directory.path().join("after.txt").exists());
+        assert!(build_rename_plan(&[RenameRequest {
+            path: source,
+            new_name: "../outside.txt".to_owned(),
+        }])
+        .is_err());
+        assert!(validate_new_file_name("CON.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_preview_rejects_symlink_sources_and_parents() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let real_dir = directory.path().join("real");
+        let linked_dir = directory.path().join("linked");
+        fs::create_dir(&real_dir).unwrap();
+        let source = real_dir.join("before.txt");
+        fs::write(&source, b"content").unwrap();
+        symlink(&source, directory.path().join("link.txt")).unwrap();
+        symlink(&real_dir, &linked_dir).unwrap();
+
+        assert!(build_rename_plan(&[RenameRequest {
+            path: directory.path().join("link.txt"),
+            new_name: "after.txt".to_owned(),
+        }])
+        .is_err());
+        assert!(build_rename_plan(&[RenameRequest {
+            path: linked_dir.join("before.txt"),
+            new_name: "after.txt".to_owned(),
+        }])
+        .is_err());
     }
 }

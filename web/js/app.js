@@ -8,12 +8,15 @@ let drives = [];
 let groups = [];
 const expandedGroups = new Map();
 const selectedFileIds = new Set();
+const selectedFiles = new Map();
 let bulkKeepRule = null;
 let latestSummary = null;
 let cleanupPlan = null;
 let groupsNeedRescan = false;
 let groupsPage = 0;
 let groupsTotal = 0;
+let folderTreeNodes = [];
+let currentFolderTreePath = "";
 let actionLogPage = 0;
 let actionLogTotal = 0;
 const groupsPageSize = 50;
@@ -29,6 +32,7 @@ let progressSample = null;
 let unlistenProgress;
 let unlistenFinished;
 let previewPath = null;
+let renamePlan = null;
 
 const $ = (selector) => document.querySelector(selector);
 const t = (key) => translations[key] || key;
@@ -176,6 +180,7 @@ function renderDrives() {
 }
 
 function applyScanPreferences(scan) {
+  $("#scan-mode").value = scan.mode || "content";
   $("#min-size").value = scan.minSize ?? 1;
   $("#max-size").value = scan.maxSize ?? "";
   $("#include-hidden").checked = Boolean(scan.includeHidden);
@@ -351,10 +356,12 @@ function renderGroups() {
     heading.className = "group-heading";
     const details = document.createElement("div");
     const title = document.createElement("h3");
-    title.textContent = `${formatBytes(group.size)} · ${group.fileCount} ${t("groupCopies")}`;
+    title.textContent = group.verified
+      ? `${formatBytes(group.size)} · ${group.fileCount} ${t("groupCopies")}`
+      : `${t("sameNameCandidates")} · ${group.fileCount} ${t("groupCopies")}`;
     const hash = document.createElement("p");
     hash.className = "hash-label";
-    hash.textContent = group.hash;
+    hash.textContent = group.verified ? group.hash : t("unverifiedNameMatch");
     details.append(title, hash);
     const reclaimable = document.createElement("strong");
     reclaimable.className = "reclaimable-label";
@@ -389,8 +396,13 @@ function renderGroups() {
         select.disabled = groupsNeedRescan;
         select.setAttribute("aria-label", t("selectFileForCleanup").replace("{path}", file.path));
         select.addEventListener("change", () => {
-          if (select.checked) selectedFileIds.add(file.id);
-          else selectedFileIds.delete(file.id);
+          if (select.checked) {
+            selectedFileIds.add(file.id);
+            selectedFiles.set(file.id, { path: file.path, verified: group.verified });
+          } else {
+            selectedFileIds.delete(file.id);
+            selectedFiles.delete(file.id);
+          }
           renderSelectionBar();
         });
         const filePath = document.createElement("span");
@@ -477,13 +489,31 @@ function renderSelectionBar() {
     ? t("bulkRuleSelected")
     : t("selectedFiles").replace("{count}", count.toLocaleString(currentLanguage));
   $("#review-cleanup-plan").disabled =
-    (count === 0 && !bulkKeepRule) || Boolean(activeScanId) || groupsNeedRescan;
+    (count === 0 && !bulkKeepRule)
+    || Boolean(activeScanId)
+    || groupsNeedRescan
+    || [...selectedFileIds].some((id) => selectedFiles.get(id)?.verified !== true);
+  $("#rename-selected").disabled = count === 0 || Boolean(activeScanId) || groupsNeedRescan;
+  const externalTools = appSettings?.externalTools || [];
+  $("#external-tool-control").classList.toggle("hidden", externalTools.length === 0 || count === 0);
+  $("#run-external-tool").classList.toggle("hidden", externalTools.length === 0);
+  $("#run-external-tool").disabled = count === 0 || Boolean(activeScanId) || groupsNeedRescan;
   const permanentOption = $('#cleanup-action option[value="permanent"]');
   if (permanentOption) {
     permanentOption.disabled = appSettings?.cleanup?.allowPermanentDelete !== true;
     if (permanentOption.disabled && $("#cleanup-action").value === "permanent") {
       $("#cleanup-action").value = appSettings?.cleanup?.defaultAction || "recycle";
     }
+  }
+  const folderPlanButton = $("#review-folder-cleanup-plan");
+  if (folderPlanButton) {
+    folderPlanButton.disabled = Boolean(activeScanId)
+      || groupsNeedRescan
+      || Number(latestSummary?.duplicateGroups || 0) === 0;
+  }
+  const deleteAll = $("#delete-all-in-target");
+  if (deleteAll) {
+    deleteAll.disabled = $("#folder-cleanup-direction").value !== "deleteInTarget";
   }
 }
 
@@ -546,6 +576,90 @@ async function loadActionLog(page = actionLogPage) {
     .replace("{pages}", String(pageCount));
   $("#action-log-previous").disabled = actionLogPage <= 0;
   $("#action-log-next").disabled = actionLogPage + 1 >= pageCount;
+}
+
+function renderFolderTree() {
+  const list = $("#folder-tree-list");
+  const treemap = $("#folder-treemap");
+  list.replaceChildren();
+  treemap.replaceChildren();
+  const currentPath = $("#folder-tree-path").value.trim();
+  $("#folder-tree-current").textContent = currentFolderTreePath || currentPath;
+  $("#folder-tree-empty").classList.toggle("hidden", folderTreeNodes.length > 0);
+  const parentPath = getParentPath(currentFolderTreePath);
+  $("#folder-tree-up").disabled = !parentPath;
+
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  svg.setAttribute("viewBox", "0 0 1000 220");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-label", t("folderTreeHeading"));
+  const total = folderTreeNodes.reduce((sum, node) => sum + Number(node.duplicateBytes || 0), 0);
+  let x = 0;
+  const colors = ["#4c83e6", "#7d67dd", "#1a9b79", "#d18b24", "#cf5e70", "#357f9d"];
+  for (const [index, node] of folderTreeNodes.entries()) {
+    const ratio = total ? Number(node.duplicateBytes || 0) / total : 1 / folderTreeNodes.length;
+    const width = index === folderTreeNodes.length - 1 ? 1000 - x : 1000 * ratio;
+    const rect = document.createElementNS(namespace, "rect");
+    rect.setAttribute("x", String(x));
+    rect.setAttribute("y", "0");
+    rect.setAttribute("width", String(Math.max(width, 0)));
+    rect.setAttribute("height", "220");
+    rect.setAttribute("fill", colors[index % colors.length]);
+    rect.setAttribute("stroke", "var(--surface)");
+    rect.setAttribute("stroke-width", "3");
+    rect.setAttribute("tabindex", "0");
+    rect.setAttribute("role", "button");
+    rect.setAttribute("aria-label", `${node.name}: ${formatBytes(node.duplicateBytes)}`);
+    const title = document.createElementNS(namespace, "title");
+    title.textContent = `${node.name} · ${formatBytes(node.duplicateBytes)}`;
+    rect.append(title);
+    rect.addEventListener("click", () => loadFolderTree(node.path));
+    rect.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") loadFolderTree(node.path);
+    });
+    svg.append(rect);
+    x += width;
+
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "folder-tree-node";
+    button.addEventListener("click", () => loadFolderTree(node.path));
+    const name = document.createElement("strong");
+    name.textContent = node.name;
+    const details = document.createElement("span");
+    details.textContent = t("folderTreeNode")
+      .replace("{count}", Number(node.duplicateFiles || 0).toLocaleString(currentLanguage))
+      .replace("{bytes}", formatBytes(node.duplicateBytes || 0));
+    button.append(name, details);
+    item.append(button);
+    list.append(item);
+  }
+  if (folderTreeNodes.length) treemap.append(svg);
+}
+
+function getParentPath(path) {
+  const normalized = path.replace(/[\\/]+$/, "");
+  const separator = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+  if (separator < 0) return "";
+  if (separator === 0) return normalized.slice(0, 1);
+  if (separator === 2 && /^[a-z]:/i.test(normalized)) return normalized.slice(0, 3);
+  return normalized.slice(0, separator);
+}
+
+async function loadFolderTree(path) {
+  const target = String(path || "").trim();
+  if (!target || !tauri?.core?.invoke) return;
+  try {
+    const children = await tauri.core.invoke("get_children", { path: target });
+    currentFolderTreePath = target;
+    $("#folder-tree-path").value = target;
+    folderTreeNodes = children;
+    renderFolderTree();
+  } catch (error) {
+    showError(`${t("folderTreeLoadError")} ${String(error)}`);
+  }
 }
 
 async function exportDuplicateGroups(format) {
@@ -649,6 +763,39 @@ async function reviewCleanupPlan() {
   }
 }
 
+async function reviewFolderCleanupPlan() {
+  const target = $("#folder-cleanup-target").value.trim();
+  if (!target) {
+    showError(t("folderTargetRequired"));
+    return;
+  }
+  if (activeScanId) {
+    showError(t("scanInProgress"));
+    return;
+  }
+  if (groupsNeedRescan || Number(latestSummary?.duplicateGroups || 0) === 0) return;
+  try {
+    const cleanup = appSettings?.cleanup || {};
+    const plan = await tauri.core.invoke("build_plan", {
+      request: {
+        mode: "folder",
+        deleteFileIds: [],
+        rule: null,
+        folder: {
+          target,
+          direction: $("#folder-cleanup-direction").value,
+          deleteAllInTarget: $("#delete-all-in-target").checked,
+        },
+        action: cleanup.defaultAction || "recycle",
+        allowPermanentDelete: cleanup.allowPermanentDelete === true,
+      },
+    });
+    renderCleanupPlan(plan);
+  } catch (error) {
+    showError(String(error));
+  }
+}
+
 async function executeCleanupPlan() {
   if (!cleanupPlan) return;
   const permanentDeleteConfirmed = cleanupPlan.action === "permanent"
@@ -678,6 +825,7 @@ async function executeCleanupPlan() {
     $("#rescan-notice").classList.toggle("hidden", result.executed === 0);
     if (result.executed > 0) groupsNeedRescan = true;
     selectedFileIds.clear();
+    selectedFiles.clear();
     bulkKeepRule = null;
     $("#keep-rule").value = "";
     renderGroups();
@@ -800,6 +948,121 @@ async function loadSettings() {
   applyScanPreferences(appSettings.scan || {});
   renderRoots();
   await loadLanguage(currentLanguage);
+  renderExternalTools();
+}
+
+function renderExternalTools() {
+  const tools = appSettings?.externalTools || [];
+  const toolList = $("#external-tool-list");
+  const select = $("#external-tool-select");
+  if (!toolList || !select) return;
+  toolList.replaceChildren();
+  select.replaceChildren();
+  for (const [index, tool] of tools.entries()) {
+    const option = document.createElement("option");
+    option.value = tool.name;
+    option.textContent = tool.name;
+    select.append(option);
+
+    const row = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = `${tool.name} — ${tool.executable}`;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "button button-quiet";
+    remove.textContent = t("removeExternalTool");
+    remove.addEventListener("click", () => removeExternalTool(index));
+    row.append(name, remove);
+    toolList.append(row);
+  }
+  renderSelectionBar();
+}
+
+async function addExternalTool() {
+  const name = $("#external-tool-name").value.trim();
+  const executable = $("#external-tool-executable").value.trim();
+  const argumentsList = $("#external-tool-arguments").value
+    .split(/\r?\n/)
+    .filter((argument) => argument.trim().length > 0);
+  if (!name || !executable || !argumentsList.some((argument) => argument.includes("{path}"))) {
+    showError(t("externalToolRequired"));
+    return;
+  }
+  const externalTools = [...(appSettings?.externalTools || []), { name, executable, arguments: argumentsList }];
+  const updated = { ...appSettings, externalTools };
+  await tauri.core.invoke("save_settings", { settings: updated });
+  appSettings = updated;
+  $("#external-tool-name").value = "";
+  $("#external-tool-executable").value = "";
+  $("#external-tool-arguments").value = "";
+  renderExternalTools();
+  showNotice(t("settingsSaved"));
+}
+
+async function removeExternalTool(index) {
+  const externalTools = [...(appSettings?.externalTools || [])];
+  externalTools.splice(index, 1);
+  const updated = { ...appSettings, externalTools };
+  await tauri.core.invoke("save_settings", { settings: updated });
+  appSettings = updated;
+  renderExternalTools();
+}
+
+function renameRequestsFromSelection() {
+  const pattern = $("#rename-pattern").value;
+  return [...selectedFiles.values()].map(({ path }, index) => {
+    const filename = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
+    const extensionStart = filename.lastIndexOf(".");
+    const hasExtension = extensionStart > 0;
+    const name = hasExtension ? filename.slice(0, extensionStart) : filename;
+    const extension = hasExtension ? filename.slice(extensionStart) : "";
+    const newName = pattern
+      .replaceAll("{name}", name)
+      .replaceAll("{ext}", extension)
+      .replaceAll("{index}", String(index + 1));
+    return { path, newName };
+  });
+}
+
+async function previewRename() {
+  const requests = renameRequestsFromSelection();
+  const plan = await tauri.core.invoke("rename_preview", { requests });
+  renamePlan = plan;
+  const list = $("#rename-preview-list");
+  list.replaceChildren();
+  for (const item of plan.items) {
+    const row = document.createElement("li");
+    row.textContent = t("renamePair")
+      .replace("{path}", item.path)
+      .replace("{targetPath}", item.targetPath);
+    list.append(row);
+  }
+  $("#rename-result").classList.add("hidden");
+  $("#apply-rename").disabled = plan.items.length === 0;
+}
+
+async function applyRename() {
+  if (!renamePlan) return;
+  const result = await tauri.core.invoke("rename_apply", { plan: renamePlan });
+  const outcome = $("#rename-result");
+  outcome.textContent = result.failed.length
+    ? `${t("renameSucceeded").replace("{count}", String(result.executed))} ${result.failed.map((item) => `${item.path}: ${item.error}`).join("; ")}`
+    : t("renameSucceeded").replace("{count}", result.executed.toLocaleString(currentLanguage));
+  outcome.classList.remove("hidden");
+  $("#apply-rename").disabled = true;
+  groupsNeedRescan = true;
+  selectedFileIds.clear();
+  selectedFiles.clear();
+  renamePlan = null;
+  renderSelectionBar();
+  loadActionLog(actionLogPage).catch((error) => showError(String(error)));
+}
+
+async function sendSelectionToExternalTool() {
+  const toolName = $("#external-tool-select").value;
+  const paths = [...selectedFiles.values()].map((file) => file.path);
+  const count = await tauri.core.invoke("run_external_tool", { toolName, paths });
+  showNotice(t("externalToolStarted").replace("{count}", count.toLocaleString(currentLanguage)));
 }
 
 async function saveSettings() {
@@ -847,6 +1110,7 @@ async function handleFinished(completion) {
   if (!result) throw new Error(t("storageError"));
   groupsNeedRescan = false;
   selectedFileIds.clear();
+  selectedFiles.clear();
   renderSelectionBar();
   renderStats(result);
   $("#dashboard-empty-card").classList.add("hidden");
@@ -922,6 +1186,7 @@ async function startScan() {
     const scanId = await tauri.core.invoke("start_scan", {
       options: {
         roots: selectedRoots,
+        mode: $("#scan-mode").value,
         minSize: minSize ?? 1,
         maxSize,
         includeHidden: $("#include-hidden").checked,
@@ -952,6 +1217,9 @@ document.querySelectorAll(".nav-item").forEach((button) => {
     $("#page-title").textContent = button.querySelector("span:last-child").textContent;
     if (button.dataset.view === "action-log") {
       loadActionLog(0).catch((error) => showError(String(error)));
+    } else if (button.dataset.view === "folder-tree") {
+      const path = $("#folder-tree-path").value.trim() || appSettings?.recentRoots?.[0] || "";
+      if (path) loadFolderTree(path);
     }
   });
 });
@@ -1045,10 +1313,55 @@ $("#groups-viewport").addEventListener("scroll", () => {
   });
 });
 $("#review-cleanup-plan").addEventListener("click", () => reviewCleanupPlan());
+$("#review-folder-cleanup-plan").addEventListener("click", () => reviewFolderCleanupPlan());
+$("#folder-cleanup-direction").addEventListener("change", renderSelectionBar);
+$("#choose-folder-cleanup-target").addEventListener("click", async () => {
+  if (!tauri?.dialog?.open) {
+    showError(t("noDesktop"));
+    return;
+  }
+  try {
+    const selected = await tauri.dialog.open({
+      directory: true,
+      multiple: false,
+      title: t("folderTarget"),
+    });
+    $("#load-folder-tree").addEventListener("click", () => {
+      loadFolderTree($("#folder-tree-path").value).catch((error) => showError(String(error)));
+    });
+    $("#choose-folder-tree-path").addEventListener("click", async () => {
+      if (!tauri?.dialog?.open) {
+        showError(t("noDesktop"));
+        return;
+      }
+      try {
+        const selected = await tauri.dialog.open({
+          directory: true,
+          multiple: false,
+          title: t("folderTreeRoot"),
+        });
+        if (selected) {
+          $("#folder-tree-path").value = selected;
+          loadFolderTree(selected);
+        }
+      } catch (error) {
+        showError(`${t("browseError")} ${String(error)}`);
+      }
+    });
+    $("#folder-tree-up").addEventListener("click", () => {
+      const parent = getParentPath(currentFolderTreePath);
+      if (parent) loadFolderTree(parent);
+    });
+    if (selected) $("#folder-cleanup-target").value = selected;
+  } catch (error) {
+    showError(`${t("browseError")} ${String(error)}`);
+  }
+});
 $("#export-groups-csv").addEventListener("click", () => exportDuplicateGroups("csv"));
 $("#export-groups-json").addEventListener("click", () => exportDuplicateGroups("json"));
 $("#clear-selection").addEventListener("click", () => {
   selectedFileIds.clear();
+  selectedFiles.clear();
   bulkKeepRule = null;
   $("#keep-rule").value = "";
   renderGroups();
@@ -1056,7 +1369,45 @@ $("#clear-selection").addEventListener("click", () => {
 $("#keep-rule").addEventListener("change", () => {
   bulkKeepRule = $("#keep-rule").value || null;
   selectedFileIds.clear();
+  selectedFiles.clear();
   renderSelectionBar();
+});
+$("#rename-selected").addEventListener("click", () => {
+  renamePlan = null;
+  $("#rename-preview-list").replaceChildren();
+  $("#apply-rename").disabled = true;
+  $("#rename-result").classList.add("hidden");
+  $("#rename-dialog").showModal();
+});
+$("#preview-rename").addEventListener("click", () => {
+  previewRename().catch((error) => showError(String(error)));
+});
+$("#apply-rename").addEventListener("click", () => {
+  applyRename().catch((error) => showError(String(error)));
+});
+$("#close-rename-dialog").addEventListener("click", () => $("#rename-dialog").close());
+$("#cancel-rename").addEventListener("click", () => $("#rename-dialog").close());
+$("#run-external-tool").addEventListener("click", () => {
+  sendSelectionToExternalTool().catch((error) => showError(String(error)));
+});
+$("#choose-external-tool").addEventListener("click", async () => {
+  if (!tauri?.dialog?.open) {
+    showError(t("noDesktop"));
+    return;
+  }
+  try {
+    const path = await tauri.dialog.open({
+      directory: false,
+      multiple: false,
+      filters: [{ name: "Executable", extensions: ["exe"] }],
+    });
+    if (path) $("#external-tool-executable").value = path;
+  } catch (error) {
+    showError(`${t("browseError")} ${String(error)}`);
+  }
+});
+$("#add-external-tool").addEventListener("click", () => {
+  addExternalTool().catch((error) => showError(`${t("settingsSaveError")} ${String(error)}`));
 });
 $("#execute-cleanup-plan").addEventListener("click", () => {
   executeCleanupPlan().catch((error) => showError(String(error)));
@@ -1088,6 +1439,7 @@ $("#save-cleanup-settings").addEventListener("click", () => {
 $("#language-select").addEventListener("change", (event) => {
   currentLanguage = event.target.value;
   Promise.all([loadLanguage(currentLanguage), saveSettings()])
+    .then(() => renderExternalTools())
     .catch((error) => showError(`${t("settingsSaveError")} ${String(error)}`));
   if ($("#view-action-log").classList.contains("active")) {
     loadActionLog(actionLogPage).catch((error) => showError(String(error)));

@@ -19,6 +19,7 @@
           <button class="nav-item active" data-view="scan"><span aria-hidden="true">⌕</span><span data-i18n="navScan">Quét</span></button>
           <button class="nav-item" data-view="dashboard"><span aria-hidden="true">▦</span><span data-i18n="navDashboard">Tổng quan</span></button>
           <button class="nav-item" data-view="groups"><span aria-hidden="true">▤</span><span data-i18n="navGroups">Nhóm trùng</span></button>
+          <button class="nav-item" data-view="folder-tree"><span aria-hidden="true">▦</span><span data-i18n="navFolderTree">Cây thư mục</span></button>
           <button class="nav-item" data-view="action-log"><span aria-hidden="true">☷</span><span data-i18n="navActionLog">Nhật ký</span></button>
           <button class="nav-item" data-view="settings"><span aria-hidden="true">⚙</span><span data-i18n="navSettings">Cài đặt</span></button>
           <button class="nav-item" data-view="about"><span aria-hidden="true">ⓘ</span><span data-i18n="navAbout">Giới thiệu</span></button>
@@ -84,6 +85,7 @@
             </section>
             <ul id="root-list" class="root-list" aria-live="polite"></ul>
             <div class="filter-row">
+              <label class="filter-control"><span data-i18n="scanMode">Chế độ quét</span><select id="scan-mode"><option value="content" data-i18n="scanContentMode">Trùng nội dung (an toàn mặc định)</option><option value="name" data-i18n="scanNameMode">Trùng tên</option></select></label>
               <label class="filter-control"><span data-i18n="minSize">Dung lượng tối thiểu</span><span class="input-with-unit"><input id="min-size" type="number" min="0" value="1" /><span>bytes</span></span></label>
               <label class="filter-control"><span data-i18n="maxSize">Dung lượng tối đa</span><span class="input-with-unit"><input id="max-size" type="number" min="0" /><span>bytes</span></span></label>
               <label class="checkbox-control"><input id="include-hidden" type="checkbox" /><span data-i18n="includeHidden">Bao gồm file ẩn</span></label>
@@ -144,7 +146,7 @@
         </section>
 
         <section class="view-panel" id="view-groups">
-          <div class="section-heading"><div><h2 data-i18n="groupsHeading">Nhóm file trùng</h2><p data-i18n="groupsHelp">Các nhóm được xác minh byte-for-byte</p></div><label class="search-box"><span aria-hidden="true">⌕</span><input id="group-search" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="Tìm tên hoặc đường dẫn..." /></label></div>
+          <div class="section-heading"><div><h2 data-i18n="groupsHeading">Nhóm file trùng</h2><p data-i18n="groupsHelp">Chỉ nhóm trùng nội dung đã xác minh mới có thể dọn</p></div><label class="search-box"><span aria-hidden="true">⌕</span><input id="group-search" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="Tìm tên hoặc đường dẫn..." /></label></div>
           <div class="group-filters">
             <label><span data-i18n="filterKind">Loại file</span><select id="group-kind"><option value="" data-i18n="allKinds">Tất cả</option><option value="image" data-i18n="kindImage">Hình ảnh</option><option value="video" data-i18n="kindVideo">Video</option><option value="document" data-i18n="kindDocument">Tài liệu</option><option value="audio" data-i18n="kindAudio">Âm thanh</option><option value="archive" data-i18n="kindArchive">Tệp nén</option><option value="other" data-i18n="kindOther">Khác</option></select></label>
             <label><span data-i18n="sortGroups">Sắp xếp</span><select id="group-sort"><option value="reclaimableDesc" data-i18n="sortReclaimable">Dung lượng thu hồi</option><option value="countDesc" data-i18n="sortCount">Số bản</option><option value="sizeDesc" data-i18n="sortSize">Dung lượng file</option><option value="name" data-i18n="sortName">Tên</option></select></label>
@@ -152,6 +154,23 @@
             <label><span data-i18n="minSize">Dung lượng tối thiểu</span><input id="group-min-size" type="number" min="0" data-i18n-placeholder="bytesPlaceholder" placeholder="bytes" /></label>
             <label><span data-i18n="maxSize">Dung lượng tối đa</span><input id="group-max-size" type="number" min="0" data-i18n-placeholder="bytesPlaceholder" placeholder="bytes" /></label>
           </div>
+          <article class="card folder-cleanup-card">
+            <div class="section-heading">
+              <div><h3 data-i18n="folderCleanupHeading">Dọn theo thư mục</h3><p data-i18n="folderCleanupHelp">Tạo kế hoạch từ kết quả đã xác minh; không xóa ngay.</p></div>
+            </div>
+            <div class="folder-cleanup-controls">
+              <label>
+                <span data-i18n="folderTarget">Thư mục mục tiêu</span>
+                <span class="folder-target-control">
+                  <input id="folder-cleanup-target" type="text" spellcheck="false" data-i18n-placeholder="folderTargetPlaceholder" placeholder="Chọn hoặc nhập đường dẫn" />
+                  <button id="choose-folder-cleanup-target" class="button button-quiet" type="button" data-i18n="chooseFolder">Chọn thư mục</button>
+                </span>
+              </label>
+              <label><span data-i18n="folderCleanupDirection">Cách xử lý</span><select id="folder-cleanup-direction"><option value="deleteInTarget" data-i18n="deleteInTarget">Xóa bản trùng trong thư mục</option><option value="keepInTarget" data-i18n="keepInTarget">Giữ bản trong thư mục, xóa bản ngoài</option></select></label>
+              <label class="checkbox-control"><input id="delete-all-in-target" type="checkbox" /><span data-i18n="deleteAllInTarget">Nếu mọi bản đều nằm trong thư mục, giữ lại một bản</span></label>
+              <button id="review-folder-cleanup-plan" class="button button-primary" type="button" data-i18n="reviewFolderCleanup">Xem kế hoạch dọn thư mục</button>
+            </div>
+          </article>
           <div class="group-summary" id="group-summary"></div>
           <div class="group-exports"><button id="export-groups-csv" class="button button-quiet" type="button" data-i18n="exportCsv">Export CSV</button><button id="export-groups-json" class="button button-quiet" type="button" data-i18n="exportJson">Export JSON</button></div>
           <p id="export-status" class="muted hidden" role="status"></p>
@@ -163,6 +182,9 @@
             <label><span data-i18n="keepRule">Keep rule</span><select id="keep-rule"><option value="" data-i18n="manualSelection">Manual selection</option><option value="oldest" data-i18n="keepOldest">Oldest</option><option value="newest" data-i18n="keepNewest">Newest</option><option value="shortestPath" data-i18n="keepShortest">Shortest path</option><option value="preferredDirs" data-i18n="keepPreferred">Preferred folders</option><option value="lexicographic" data-i18n="keepLexicographic">Lexicographic path</option></select></label>
             <label><span data-i18n="preferredDirectories">Preferred folders</span><input id="preferred-directories" type="text" data-i18n-placeholder="preferredDirectoriesPlaceholder" placeholder="One path per line" /></label>
             <label><span data-i18n="cleanupAction">Cleanup method</span><select id="cleanup-action"><option value="recycle" data-i18n="actionRecycle">Recycle bin</option><option value="quarantine" data-i18n="actionQuarantine">Same-drive quarantine</option><option value="permanent" data-i18n="actionPermanent">Permanent delete</option></select></label>
+            <button id="rename-selected" class="button button-quiet" type="button" data-i18n="renameSelected">Rename selected</button>
+            <label id="external-tool-control" class="hidden"><span data-i18n="externalTool">External tool</span><select id="external-tool-select"></select></label>
+            <button id="run-external-tool" class="button button-quiet hidden" type="button" data-i18n="sendToExternalTool">Send to tool</button>
             <button id="review-cleanup-plan" class="button button-primary" type="button" data-i18n="reviewCleanupPlan">Review plan</button>
             <button id="clear-selection" class="button button-quiet" type="button" data-i18n="clearSelection">Clear selection</button>
           </div>
@@ -176,7 +198,31 @@
             <label><span data-i18n="defaultCleanupAction">Cách dọn mặc định</span><select id="default-cleanup-action"><option value="recycle" data-i18n="actionRecycle">Thùng rác</option><option value="quarantine" data-i18n="actionQuarantine">Cách ly trên cùng ổ</option><option value="permanent" data-i18n="actionPermanent">Xóa vĩnh viễn</option></select></label>
             <label class="checkbox-control"><input id="allow-permanent-delete" type="checkbox" /><span data-i18n="allowPermanentDelete">Cho phép bật xóa vĩnh viễn (vẫn cần xác nhận lần hai)</span></label>
             <label><span data-i18n="protectedDirectories">Thư mục được bảo vệ</span><textarea id="protected-directories" rows="5" spellcheck="false"></textarea></label>
+            <fieldset class="external-tools-settings">
+              <legend data-i18n="externalToolsHeading">External tools</legend>
+              <p class="muted" data-i18n="externalToolsHelp">Each argument is one line; include {path}. No command shell is used.</p>
+              <label><span data-i18n="externalToolName">Tool name</span><input id="external-tool-name" type="text" /></label>
+              <label><span data-i18n="externalToolExecutable">Executable path</span><span class="folder-target-control"><input id="external-tool-executable" type="text" spellcheck="false" /><button id="choose-external-tool" class="button button-quiet" type="button" data-i18n="browse">Browse</button></span></label>
+              <label><span data-i18n="externalToolArguments">Arguments (one per line)</span><textarea id="external-tool-arguments" rows="3" spellcheck="false" placeholder="--input&#10;{path}"></textarea></label>
+              <button id="add-external-tool" class="button button-secondary" type="button" data-i18n="addExternalTool">Add tool</button>
+              <ul id="external-tool-list" class="external-tool-list"></ul>
+            </fieldset>
             <div class="card-footer"><span class="safe-note" data-i18n="protectedDirectoriesHelp">Mỗi dòng là một đường dẫn; các file trong đó không được đưa vào kế hoạch dọn.</span><button id="save-cleanup-settings" class="button button-primary" type="button" data-i18n="saveSettings">Lưu cài đặt</button></div>
+          </article>
+        </section>
+
+        <section class="view-panel" id="view-folder-tree">
+          <div class="section-heading"><div><h2 data-i18n="folderTreeHeading">Cây thư mục trùng lặp</h2><p data-i18n="folderTreeHelp">Dung lượng được tính từ các nhóm trùng nội dung đã xác minh.</p></div></div>
+          <article class="card folder-tree-card">
+            <div class="folder-tree-controls">
+              <label><span data-i18n="folderTreeRoot">Thư mục gốc</span><span class="folder-target-control"><input id="folder-tree-path" type="text" spellcheck="false" data-i18n-placeholder="folderTargetPlaceholder" placeholder="Chọn hoặc nhập đường dẫn" /><button id="choose-folder-tree-path" class="button button-quiet" type="button" data-i18n="chooseFolder">Chọn thư mục</button></span></label>
+              <button id="load-folder-tree" class="button button-primary" type="button" data-i18n="loadFolderTree">Tải cây thư mục</button>
+              <button id="folder-tree-up" class="button button-quiet" type="button" data-i18n="folderTreeUp" disabled>Thư mục cha</button>
+            </div>
+            <p id="folder-tree-current" class="muted"></p>
+            <p id="folder-tree-empty" class="muted hidden" data-i18n="folderTreeEmpty">Không có thư mục con chứa file trùng đã xác minh.</p>
+            <div id="folder-treemap" class="folder-treemap" role="img"></div>
+            <ul id="folder-tree-list" class="folder-tree-list" aria-live="polite"></ul>
           </article>
         </section>
 
@@ -209,6 +255,15 @@
       <img id="preview-image" class="preview-image hidden" alt="" />
       <pre id="preview-text" class="preview-text hidden"></pre>
       <div class="cleanup-dialog-actions"><button id="preview-open-location" class="button button-quiet" type="button" data-i18n="openLocation">Open location</button><button id="preview-open-file" class="button button-primary" type="button" data-i18n="openFile">Open file</button></div>
+    </dialog>
+    <dialog id="rename-dialog" class="cleanup-dialog">
+      <div class="cleanup-dialog-heading"><h2 data-i18n="renameHeading">Rename preview</h2><button id="close-rename-dialog" class="button button-quiet" type="button" data-i18n-aria-label="closeDialog" aria-label="Close">×</button></div>
+      <label><span data-i18n="renamePattern">Filename pattern</span><input id="rename-pattern" type="text" value="{name} ({index}){ext}" /></label>
+      <p class="muted" data-i18n="renamePatternHelp">Use {name}, {ext}, and {index}; preview changes before applying.</p>
+      <button id="preview-rename" class="button button-secondary" type="button" data-i18n="previewRename">Preview names</button>
+      <ul id="rename-preview-list" class="cleanup-plan-items"></ul>
+      <div id="rename-result" class="alert hidden" role="status"></div>
+      <div class="cleanup-dialog-actions"><button id="cancel-rename" class="button button-quiet" type="button" data-i18n="cancelPlan">Cancel</button><button id="apply-rename" class="button button-primary" type="button" disabled data-i18n="applyRename">Apply rename</button></div>
     </dialog>
   </body>
 </html>

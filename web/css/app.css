@@ -195,6 +195,25 @@ h3 { margin-bottom: 5px; font-size: 14px; }
 .group-filters select, .group-filters input { min-width: 150px; height: 34px; padding: 0 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 11px; }
 .group-filters label:last-child { flex: 1; }
 .group-filters label:last-child input { width: 100%; }
+.folder-cleanup-card { margin-top: 14px; padding: 14px; }
+.folder-cleanup-card h3 { margin: 0; font-size: 13px; }
+.folder-cleanup-card p { margin: 5px 0 0; }
+.folder-cleanup-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 13px; }
+.folder-cleanup-controls > label:not(.checkbox-control) { display: grid; min-width: 180px; flex: 1 1 220px; gap: 5px; color: var(--muted); font-size: 10px; }
+.folder-target-control { display: flex; gap: 7px; }
+.folder-target-control input, .folder-cleanup-controls select { min-width: 0; min-height: 34px; padding: 0 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font: inherit; }
+.folder-target-control input { width: 100%; }
+.folder-cleanup-controls .checkbox-control { padding-bottom: 8px; }
+.folder-cleanup-controls .button { min-height: 34px; }
+.folder-tree-card { display: grid; gap: 12px; margin-top: 18px; padding: 16px; }
+.folder-tree-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.folder-tree-controls > label { display: grid; min-width: 220px; flex: 1 1 280px; gap: 5px; color: var(--muted); font-size: 10px; }
+.folder-treemap { min-height: 14px; overflow: hidden; border-radius: 9px; }
+.folder-treemap svg { display: block; width: 100%; height: 190px; }
+.folder-treemap rect { cursor: pointer; }
+.folder-tree-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; margin: 0; padding: 0; list-style: none; }
+.folder-tree-node { display: grid; width: 100%; gap: 4px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
+.folder-tree-node span { color: var(--muted); font-size: 10px; }
 .group-summary { margin: 17px 0 9px; color: var(--muted); font-size: 11px; }
 .group-exports { display: flex; justify-content: flex-end; gap: 8px; margin: 8px 0; }
 #export-status { overflow-wrap: anywhere; }
@@ -214,8 +233,15 @@ h3 { margin-bottom: 5px; font-size: 14px; }
 .cleanup-dialog-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 15px; }
 .settings-card { display: grid; max-width: 760px; gap: 18px; margin-top: 18px; padding: 20px; }
 .settings-card > label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
-.settings-card select, .settings-card textarea { width: 100%; padding: 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font: inherit; }
+.settings-card select, .settings-card textarea, .settings-card input { width: 100%; padding: 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text); font: inherit; }
 .settings-card textarea { resize: vertical; font-family: "Cascadia Code", Consolas, monospace; }
+.external-tools-settings { display: grid; gap: 12px; min-width: 0; padding: 14px; border: 1px solid var(--border); border-radius: 9px; }
+.external-tools-settings legend { padding: 0 6px; color: var(--text); font-size: 12px; font-weight: 650; }
+.external-tools-settings > label { display: grid; gap: 7px; color: var(--muted); font-size: 11px; }
+.external-tool-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.external-tool-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; overflow-wrap: anywhere; }
+.external-tools-settings .folder-target-control input { min-width: 0; }
+.external-tools-settings .folder-target-control button { flex: 0 0 auto; }
 .action-log-card { margin-top: 18px; padding: 14px; }
 .action-log-scroll { overflow: auto; }
 .action-log-scroll table { width: 100%; border-collapse: collapse; font-size: 10px; text-align: left; }

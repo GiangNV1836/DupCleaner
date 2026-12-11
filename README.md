@@ -63,6 +63,9 @@ its pull request only after required checks pass.
   rechecks file identity, size, modification time, and exact bytes against a
   retained copy immediately before acting. Protected and system locations are
   rejected, and an action journal is committed before file operations begin.
+- Renames use a dry-run preview, reject existing targets, and run through the
+  tested core `actions` module. Configured external tools receive each path as
+  a separate argument; no shell is invoked.
 - Duplicate results can be exported to CSV or JSON under `data/exports`.
 - DupCleaner does not use a network service or shell plugin.
 

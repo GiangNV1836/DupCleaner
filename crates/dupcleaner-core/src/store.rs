@@ -1,6 +1,8 @@
-use crate::actions::{build_plan, is_protected, CleanupPlan, PlanMode, PlanRequest};
+use crate::actions::{build_plan, is_protected, CleanupPlan, PlanMode, PlanRequest, RenamePlan};
 use crate::rules::apply_keep_rule;
-use crate::scan::{DuplicateGroup, FileKind, ScanResult, ScannedFile};
+use crate::scan::{
+    CachedFileHash, DuplicateGroup, FileKind, ScanCacheKey, ScanResult, ScannedFile,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -49,11 +51,26 @@ pub struct DirectoryStats {
     pub duplicate_files: usize,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderNode {
+    pub name: String,
+    pub path: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub duplicate_files: usize,
+    pub duplicate_bytes: u64,
+    pub has_children: bool,
+}
+
 impl From<&ScanResult> for ScanSummary {
     fn from(result: &ScanResult) -> Self {
         let mut kinds: HashMap<FileKind, KindStats> = HashMap::new();
         let mut directories: HashMap<String, usize> = HashMap::new();
         for group in &result.groups {
+            if !group.verified {
+                continue;
+            }
             let stats = kinds.entry(group.kind).or_insert(KindStats {
                 kind: group.kind,
                 duplicate_groups: 0,
@@ -243,6 +260,14 @@ impl Store {
                  signature TEXT,
                  extension_mismatch INTEGER NOT NULL DEFAULT 0
              );
+             CREATE TABLE IF NOT EXISTS file_hash_cache (
+                 path TEXT PRIMARY KEY,
+                 size INTEGER NOT NULL,
+                 modified_ns INTEGER,
+                 file_id TEXT,
+                 full_hash TEXT NOT NULL,
+                 verified_group TEXT
+             );
              CREATE TABLE IF NOT EXISTS dashboard_stats (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  by_kind_json TEXT NOT NULL,
@@ -284,6 +309,31 @@ impl Store {
         write_scan(&transaction, result)?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn get_cached_hashes(&self, keys: &[ScanCacheKey]) -> StoreResult<Vec<CachedFileHash>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT full_hash, verified_group FROM file_hash_cache
+             WHERE path = ?1 AND size = ?2 AND modified_ns IS ?3 AND file_id IS ?4",
+        )?;
+        let mut entries = Vec::new();
+        for key in keys {
+            let modified_ns = key.modified_ns.map(to_i64_u128).transpose()?;
+            let cached = statement
+                .query_row(
+                    params![key.path, to_i64(key.size)?, modified_ns, key.file_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?;
+            if let Some((full_hash, verified_group)) = cached {
+                entries.push(CachedFileHash {
+                    key: key.clone(),
+                    full_hash,
+                    verified_group,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     pub fn get_summary(&self) -> StoreResult<Option<ScanSummary>> {
@@ -437,6 +487,90 @@ impl Store {
             page_size,
             groups,
         })
+    }
+
+    pub fn get_children(&self, path: &str) -> StoreResult<Vec<FolderNode>> {
+        let normalized_parent = path.replace('\\', "/");
+        let trimmed_parent = normalized_parent.trim_end_matches('/');
+        let parent = if trimmed_parent.is_empty() && normalized_parent.starts_with('/') {
+            "/".to_owned()
+        } else if trimmed_parent.len() == 2 && trimmed_parent.ends_with(':') {
+            format!("{trimmed_parent}/")
+        } else {
+            trimmed_parent.to_owned()
+        };
+        let prefix = if parent.is_empty() || parent.ends_with('/') {
+            parent.clone()
+        } else {
+            format!("{parent}/")
+        };
+        let escaped_prefix = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped_prefix}%");
+        let mut statement = self.connection.prepare(
+            "SELECT f.path, f.size
+             FROM files f
+             JOIN duplicate_groups g ON g.id = f.group_id
+             WHERE g.verified = 1 AND lower(replace(f.path, '\\', '/')) LIKE lower(?1) ESCAPE '\\'",
+        )?;
+        let rows = statement
+            .query_map([pattern], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut children = BTreeMap::<String, FolderNode>::new();
+        for (file_path, size) in rows {
+            let normalized_file = file_path.replace('\\', "/");
+            let relative = folder_relative_path(&normalized_file, &parent);
+            let Some(relative) = relative else {
+                continue;
+            };
+            if !relative.contains('/') {
+                continue;
+            }
+            let mut components = relative.split('/');
+            let Some(name) = components.next().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let has_children = components.clone().count() > 1;
+            let child_path = if parent.is_empty() {
+                let root = if normalized_file.starts_with('/') {
+                    "/"
+                } else {
+                    ""
+                };
+                format!("{root}{name}")
+            } else {
+                Path::new(&parent).join(name).to_string_lossy().into_owned()
+            };
+            let node = children
+                .entry(child_path.clone())
+                .or_insert_with(|| FolderNode {
+                    name: name.to_owned(),
+                    path: child_path,
+                    files: 0,
+                    bytes: 0,
+                    duplicate_files: 0,
+                    duplicate_bytes: 0,
+                    has_children: false,
+                });
+            node.files = node.files.saturating_add(1);
+            node.duplicate_files = node.duplicate_files.saturating_add(1);
+            let size = from_i64(size)?;
+            node.bytes = node.bytes.saturating_add(size);
+            node.duplicate_bytes = node.duplicate_bytes.saturating_add(size);
+            node.has_children |= has_children;
+        }
+        let mut children = children.into_values().collect::<Vec<_>>();
+        children.sort_by(|left, right| {
+            right
+                .duplicate_bytes
+                .cmp(&left.duplicate_bytes)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        Ok(children)
     }
 
     pub fn get_group_files(
@@ -622,6 +756,51 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(plan)
+    }
+
+    pub fn save_rename_plan(&mut self, plan: &RenamePlan) -> StoreResult<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute(
+            "INSERT INTO plans (id, created_at_ms, action, plan_json, status)
+             VALUES (?1, ?2, 'rename', ?3, 'draft')",
+            params![plan.plan_id, unix_time_ms()?, serde_json::to_string(plan)?],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn start_rename_execution(&mut self, plan: &RenamePlan) -> StoreResult<()> {
+        let transaction = self.connection.transaction()?;
+        let plan_json = serde_json::to_string(plan)?;
+        let updated = transaction.execute(
+            "UPDATE plans SET status = 'executing'
+             WHERE id = ?1 AND action = 'rename' AND status = 'draft' AND plan_json = ?2",
+            params![plan.plan_id, plan_json],
+        )?;
+        if updated != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rename plan is missing, changed, or already used",
+            )
+            .into());
+        }
+        let mut statement = transaction.prepare_cached(
+            "INSERT INTO action_log (
+                 plan_id, file_id, path, hash, action, status, error, created_at_ms
+             ) VALUES (?1, ?2, ?3, '', 'rename', 'pending', NULL, ?4)",
+        )?;
+        let created_at_ms = unix_time_ms()?;
+        for item in &plan.items {
+            statement.execute(params![
+                plan.plan_id,
+                item.file_id,
+                item.path,
+                created_at_ms
+            ])?;
+        }
+        drop(statement);
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn get_plan(&self, plan_id: &str) -> StoreResult<Option<CleanupPlan>> {
@@ -933,6 +1112,9 @@ fn write_scan(transaction: &Transaction<'_>, result: &ScanResult) -> StoreResult
     )?;
     transaction.execute("DELETE FROM duplicate_groups", [])?;
     transaction.execute("DELETE FROM scans", [])?;
+    if !result.cancelled {
+        transaction.execute("DELETE FROM file_hash_cache", [])?;
+    }
     let summary = ScanSummary::from(result);
     let errors_json = serde_json::to_string(&summary.errors)?;
     let by_kind_json = serde_json::to_string(&summary.by_kind)?;
@@ -972,13 +1154,6 @@ fn write_scan(transaction: &Transaction<'_>, result: &ScanResult) -> StoreResult
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for group in &result.groups {
-        if !group.verified {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "refusing to persist an unverified duplicate group",
-            )
-            .into());
-        }
         group_statement.execute(params![
             group.id,
             group.hash,
@@ -1000,6 +1175,27 @@ fn write_scan(transaction: &Transaction<'_>, result: &ScanResult) -> StoreResult
                 file.extension_mismatch
             ])?;
         }
+    }
+    let mut cache_statement = transaction.prepare_cached(
+        "INSERT INTO file_hash_cache
+         (path, size, modified_ns, file_id, full_hash, verified_group)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(path) DO UPDATE SET
+             size = excluded.size,
+             modified_ns = excluded.modified_ns,
+             file_id = excluded.file_id,
+             full_hash = excluded.full_hash,
+             verified_group = excluded.verified_group",
+    )?;
+    for entry in &result.cache_entries {
+        cache_statement.execute(params![
+            entry.key.path,
+            to_i64(entry.key.size)?,
+            entry.key.modified_ns.map(to_i64_u128).transpose()?,
+            entry.key.file_id,
+            entry.full_hash,
+            entry.verified_group
+        ])?;
     }
     Ok(())
 }
@@ -1061,6 +1257,21 @@ fn non_empty(value: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn folder_relative_path<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
+    if parent.is_empty() {
+        return Some(path.trim_start_matches('/'));
+    }
+    let prefix = format!("{}/", parent.trim_end_matches('/'));
+    let matched = path.get(..prefix.len())?;
+    if cfg!(windows) {
+        matched
+            .eq_ignore_ascii_case(&prefix)
+            .then(|| &path[prefix.len()..])
+    } else {
+        path.strip_prefix(&prefix)
+    }
+}
+
 fn parse_kind(value: &str) -> StoreResult<FileKind> {
     match value {
         "image" => Ok(FileKind::Image),
@@ -1078,8 +1289,99 @@ fn parse_kind(value: &str) -> StoreResult<FileKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actions::{
+        build_rename_plan, execute_rename_plan, RenameRequest, SystemRenameOperator,
+    };
     use crate::scan::{scan, ScanOptions};
     use std::fs;
+
+    #[test]
+    fn records_rename_action_before_execution_and_finishes_its_log() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("before.txt");
+        fs::write(&source, b"rename me").unwrap();
+        let plan = build_rename_plan(&[RenameRequest {
+            path: source.clone(),
+            new_name: "after.txt".to_owned(),
+        }])
+        .unwrap();
+        let mut store = Store::open(directory.path().join("cache.db")).unwrap();
+        store.save_rename_plan(&plan).unwrap();
+        store.start_rename_execution(&plan).unwrap();
+        assert_eq!(
+            store.get_action_log(0, 10).unwrap().entries[0].status,
+            "pending"
+        );
+
+        let result = execute_rename_plan(&plan, &SystemRenameOperator, |item, outcome| {
+            store
+                .record_action_result(&plan.plan_id, &item.file_id, outcome)
+                .map_err(|error| io::Error::other(error.to_string()))
+        })
+        .unwrap();
+        store.finish_execution(&plan.plan_id).unwrap();
+
+        assert_eq!(result.executed, 1);
+        assert_eq!(
+            store.get_action_log(0, 10).unwrap().entries[0].status,
+            "succeeded"
+        );
+        assert_eq!(
+            fs::read(directory.path().join("after.txt")).unwrap(),
+            b"rename me"
+        );
+    }
+
+    #[test]
+    fn persists_hash_cache_and_rejects_changed_file_fingerprints() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("first.bin"), b"same").unwrap();
+        fs::write(directory.path().join("copy.bin"), b"same").unwrap();
+        let result = scan(
+            &ScanOptions {
+                roots: vec![directory.path().to_path_buf()],
+                ..ScanOptions::default()
+            },
+            |_| {},
+        );
+        let mut store = Store::open(directory.path().join("cache.db")).unwrap();
+        store.save_scan(&result).unwrap();
+
+        let keys = result
+            .cache_entries
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect::<Vec<_>>();
+        let cached = store.get_cached_hashes(&keys).unwrap();
+        assert_eq!(cached.len(), keys.len());
+        assert!(cached.iter().all(|entry| entry.verified_group.is_some()));
+
+        let mutations = [
+            {
+                let mut key = keys[0].clone();
+                key.size += 1;
+                key
+            },
+            {
+                let mut key = keys[0].clone();
+                key.modified_ns = Some(key.modified_ns.unwrap_or_default().saturating_add(1));
+                key
+            },
+            {
+                let mut key = keys[0].clone();
+                key.file_id = Some("different-file-id".to_owned());
+                key
+            },
+            {
+                let mut key = keys[0].clone();
+                key.path.push_str(".different");
+                key
+            },
+        ];
+        for changed_key in mutations {
+            assert!(store.get_cached_hashes(&[changed_key]).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn persists_latest_summary_and_pages_groups_from_sqlite() {
@@ -1185,6 +1487,91 @@ mod tests {
             .unwrap();
         assert_eq!(mismatched.signature.as_deref(), Some("png"));
         assert!(mismatched.extension_mismatch);
+    }
+
+    #[test]
+    fn persists_name_only_matches_but_refuses_cleanup_plans_for_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        fs::write(first.join("same.txt"), b"first contents").unwrap();
+        fs::write(second.join("same.txt"), b"other contents").unwrap();
+        let result = scan(
+            &ScanOptions {
+                roots: vec![directory.path().to_path_buf()],
+                mode: crate::scan::ScanMode::Name,
+                ..ScanOptions::default()
+            },
+            |_| {},
+        );
+        let mut store = Store::open(directory.path().join("cache.db")).unwrap();
+        store.save_scan(&result).unwrap();
+
+        let group = store
+            .get_groups(&GroupQuery::default())
+            .unwrap()
+            .groups
+            .remove(0);
+        assert!(!group.verified);
+        let file = store
+            .get_group_files(&group.id, 0, 1)
+            .unwrap()
+            .files
+            .remove(0);
+        let request = crate::actions::PlanRequest {
+            delete_file_ids: vec![file.id],
+            mode: PlanMode::Manual,
+            rule: None,
+            folder: None,
+            action: crate::actions::CleanupAction::Recycle,
+            allow_permanent_delete: false,
+        };
+        assert_eq!(
+            store
+                .create_plan(&request, &[], false)
+                .unwrap_err()
+                .to_string(),
+            "SR05_NOT_VERIFIED"
+        );
+    }
+
+    #[test]
+    fn folder_children_aggregate_only_verified_duplicate_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("scan");
+        fs::create_dir_all(root.join("alpha/nested")).unwrap();
+        fs::create_dir_all(root.join("beta")).unwrap();
+        fs::write(root.join("alpha/one.bin"), b"copy").unwrap();
+        fs::write(root.join("beta/one.bin"), b"copy").unwrap();
+        fs::write(root.join("alpha/nested/two.bin"), b"other").unwrap();
+        fs::write(root.join("beta/two.bin"), b"other").unwrap();
+        let result = scan(
+            &ScanOptions {
+                roots: vec![root.clone()],
+                ..ScanOptions::default()
+            },
+            |_| {},
+        );
+        let mut store = Store::open(directory.path().join("cache.db")).unwrap();
+        store.save_scan(&result).unwrap();
+
+        let children = store.get_children(&root.to_string_lossy()).unwrap();
+        assert_eq!(children.len(), 2);
+        let alpha = children.iter().find(|node| node.name == "alpha").unwrap();
+        let beta = children.iter().find(|node| node.name == "beta").unwrap();
+        assert_eq!(alpha.duplicate_files, 2);
+        assert_eq!(alpha.duplicate_bytes, 9);
+        assert!(alpha.has_children);
+        assert_eq!(beta.duplicate_files, 2);
+        assert_eq!(beta.duplicate_bytes, 9);
+        assert!(!beta.has_children);
+
+        let nested = store.get_children(&alpha.path).unwrap();
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].name, "nested");
+        assert_eq!(nested[0].duplicate_bytes, 5);
     }
 
     #[test]
