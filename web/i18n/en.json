@@ -211,6 +211,7 @@
   "cleanupPlanHeading": "Review cleanup plan",
   "closeDialog": "Close",
   "cleanupPlanSummary": "{count} files · {bytes} recoverable · {action}",
+  "recycleBinMayBeUnavailable": "Some files are on removable or network drives; the recycle bin may be unavailable. Consider same-drive quarantine.",
   "planItemPair": "{path} -> keep {keepPath}",
   "cancelPlan": "Cancel",
   "executePlan": "Execute plan",

@@ -211,6 +211,7 @@
   "cleanupPlanHeading": "Xem lại kế hoạch dọn",
   "closeDialog": "Đóng",
   "cleanupPlanSummary": "{count} file · có thể thu hồi {bytes} · {action}",
+  "recycleBinMayBeUnavailable": "Một số file nằm trên ổ di động hoặc ổ mạng nên có thể không có Thùng rác. Hãy cân nhắc cách ly trên cùng ổ.",
   "planItemPair": "{path} -> giữ {keepPath}",
   "cancelPlan": "Hủy",
   "executePlan": "Thực hiện kế hoạch",

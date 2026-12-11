@@ -769,6 +769,21 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_draft_plan(&self, plan: &CleanupPlan) -> StoreResult<()> {
+        let updated = self.connection.execute(
+            "UPDATE plans SET plan_json = ?1 WHERE id = ?2 AND status = 'draft'",
+            params![serde_json::to_string(plan)?, plan.plan_id],
+        )?;
+        if updated != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "draft cleanup plan was not found",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn start_rename_execution(&mut self, plan: &RenamePlan) -> StoreResult<()> {
         let transaction = self.connection.transaction()?;
         let plan_json = serde_json::to_string(plan)?;
@@ -1617,7 +1632,7 @@ mod tests {
         let database = directory.path().join("cache.db");
         let mut store = Store::open(database).unwrap();
         store.save_scan(&result).unwrap();
-        let plan = store
+        let mut plan = store
             .create_plan(
                 &PlanRequest {
                     delete_file_ids: vec![selected_file_id],
@@ -1653,7 +1668,7 @@ mod tests {
         let mut store = Store::open(&database).unwrap();
         store.save_scan(&result).unwrap();
 
-        let plan = store
+        let mut plan = store
             .create_plan(
                 &PlanRequest {
                     delete_file_ids: vec![selected_file_id.clone()],
@@ -1668,6 +1683,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(plan.total_files, 1);
+        plan.warnings
+            .push("RECYCLE_BIN_MAY_NOT_BE_AVAILABLE".to_owned());
+        store.update_draft_plan(&plan).unwrap();
+        assert_eq!(
+            store.get_plan(&plan.plan_id).unwrap().unwrap().warnings,
+            ["RECYCLE_BIN_MAY_NOT_BE_AVAILABLE"]
+        );
         assert_eq!(
             store.get_plan(&plan.plan_id).unwrap().unwrap().items.len(),
             1

@@ -22,6 +22,23 @@ struct ScanManager {
     active: Arc<Mutex<Option<ActiveScan>>>,
 }
 
+#[cfg(windows)]
+fn path_may_lack_recycle_bin(path: &Path) -> bool {
+    use std::iter;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let root = path.components().take(2).collect::<std::path::PathBuf>();
+    let wide_root = root.as_os_str().encode_wide().chain(iter::once(0)).collect::<Vec<_>>();
+    matches!(unsafe { GetDriveTypeW(PCWSTR(wide_root.as_ptr())) }, 2 | 4)
+}
+
+#[cfg(not(windows))]
+fn path_may_lack_recycle_bin(_path: &Path) -> bool {
+    false
+}
+
 #[derive(Clone)]
 struct ActiveScan {
     id: String,
@@ -459,16 +476,30 @@ async fn build_plan(
             .clone();
         let mut request = request;
         request.allow_permanent_delete = cleanup.allow_permanent_delete;
-        data_store
+        let mut store = data_store
             .0
             .lock()
-            .map_err(|_| "scan database lock was poisoned".to_owned())?
+            .map_err(|_| "scan database lock was poisoned".to_owned())?;
+        let mut plan = store
             .create_plan(
                 &request,
                 &cleanup.protected_dirs,
                 cleanup.allow_permanent_delete,
             )
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        if plan.action == dupcleaner_core::CleanupAction::Recycle
+            && plan
+                .items
+                .iter()
+                .any(|item| path_may_lack_recycle_bin(Path::new(&item.path)))
+        {
+            plan.warnings
+                .push("RECYCLE_BIN_MAY_NOT_BE_AVAILABLE".to_owned());
+            store
+                .update_draft_plan(&plan)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(plan)
     })
     .await
     .map_err(|error| format!("cleanup plan worker failed: {error}"))?

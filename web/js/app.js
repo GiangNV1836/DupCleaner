@@ -526,6 +526,16 @@ function renderCleanupPlan(plan) {
     .replace("{action}", actionText);
   const list = $("#cleanup-plan-items");
   list.replaceChildren();
+  const warningList = $("#cleanup-plan-warnings");
+  warningList.replaceChildren();
+  for (const warning of plan.warnings || []) {
+    const row = document.createElement("li");
+    row.textContent = warning === "RECYCLE_BIN_MAY_NOT_BE_AVAILABLE"
+      ? t("recycleBinMayBeUnavailable")
+      : warning;
+    warningList.append(row);
+  }
+  warningList.classList.toggle("hidden", warningList.childElementCount === 0);
   for (const item of plan.items) {
     const row = document.createElement("li");
     row.textContent = t("planItemPair")
